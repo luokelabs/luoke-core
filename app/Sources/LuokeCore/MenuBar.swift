@@ -23,6 +23,13 @@ final class MenuBar: NSObject, NSMenuDelegate {
         item = it
         model.$status.combineLatest(model.$hubError, model.$updateFound).receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.statusChanged() }.store(in: &subs)
+        // 安全输入被别的程序占着（luoke-ime#18）：菜单里写明，鼠标停在图标上也看得到
+        SecureInputWatch.shared.$holder.receive(on: RunLoop.main)
+            .sink { [weak self] h in
+                self?.item?.button?.toolTip = h.map { "螺壳\n" + SecureInput.hint(holder: $0) } ?? "螺壳"
+                if self?.menuOpen == true { self?.rebuild() }
+            }.store(in: &subs)
+        SecureInputWatch.shared.start()
         statusChanged()
     }
 
@@ -122,6 +129,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
         } else {
             add(text("启动中"))
         }
+        if let h = SecureInputWatch.shared.holder { add(text(SecureInput.hint(holder: h))) }
         menu.addItem(.separator())
         // 主窗口那边的几项（luoke-core#68）：急事（有才列）、打开螺壳、暂停提醒一小时
         let agentItems = MainWindow.menuItems()

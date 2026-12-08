@@ -1220,8 +1220,10 @@ final class AgentProcess {
         // disclaim：核心不起扫描（扫描由本体经 ToolHost 起），它起的包外程序不借螺壳的授权（Spawn.swift）
         let p = Spawn.process(python, args)
         p.currentDirectoryURL = Self.coreDir                // -m 从这里找 luoke_agent 和 vendor/
-        p.environment = ["PATH": "/usr/bin:/bin", "HOME": NSHomeDirectory(), "PYTHONDONTWRITEBYTECODE": "1",
-                         "LUOKE_AGENT_PYTHON": python]      // 核心盯着它：本体换了版本就退出（75）要求重起
+        var env = ["PATH": "/usr/bin:/bin", "HOME": NSHomeDirectory(), "PYTHONDONTWRITEBYTECODE": "1",
+                   "LUOKE_AGENT_PYTHON": python]            // 核心盯着它：本体换了版本就退出（75）要求重起
+        UILanguage.add(to: &env)                            // 窗口还没发过请求时（后台出简报）照它；之后跟窗口的 Accept-Language
+        p.environment = env
         p.standardInput = host?.agentEnd ?? FileHandle.nullDevice
         p.standardOutput = FileHandle.nullDevice
         p.standardError = Self.log()                        // 核心只往标准错误写元数据

@@ -12,7 +12,8 @@ for 是哪些发布号前缀在 VM 里编（默认只有内部版和本机版）
 镜像里开机就跑 job/run.sh，跑完关机；宿主机等 VM 停下、收走 out/、删掉 VM。
 VM 名字带 reljob- 前缀，出版机的 VM 管家不碰它；编的时候放 release-<pid>.hold，管家就不起新的 CI VM。
 一版要连着编好几台（配件、主控）时，调用方再用 SessionHold 放一个整段的 release-session-<pid>.hold，台和台之间不留空档。
-两台 VM 的上限（Apple 的许可）算在一起：CI 的 VM 正在跑就等它跑完。
+两台 VM 的上限（Apple 的许可）按整台机器算：CI 的 VM、别的账户的 VM 正在跑就等它们跑完；lume ls 只看得见本账户的，
+所以同时数整台机器上的 VM 进程，取两者大的。还是撞上了上限（别的账户的 VM 刚好起来），lume run 起不来，就回去等空位再起。
 """
 from __future__ import annotations
 
@@ -39,6 +40,10 @@ SHARE = "/Volumes/My Shared Files"
 GJOB, GOUT = f"{SHARE}/job", f"{SHARE}/out"
 GWORK = "$HOME/w"                       # VM 里的工作目录：共享目录只读，编译要往源码目录里写（app/.build 等）
 MAX_VMS = 2                              # Apple 的许可：每台 Mac 最多再跑两个 macOS 实例
+MAX_WAIT = 2 * 3600                      # 等空位最多等多久（撞上上限以后回去再等也算在里面）
+PS = "/bin/ps"
+VZ_PROC = "com.apple.Virtualization.VirtualMachine"     # Virtualization.framework 每台运行中的 VM 一个进程，哪个账户起的都看得见
+LIMIT = re.compile(r"exceeds the limit", re.I)          # lume run 撞上台数上限时的报错（The number of virtual machines exceeds the limit）
 PY_CACHE = os.path.expanduser("~/Library/Caches/luoke-core/python-build-standalone")   # package_python_app.py 的 CACHE
 ENV = dict(os.environ, LUME_TELEMETRY_ENABLED="false")    # lume 默认开遥测，每条命令都关
 
@@ -120,19 +125,45 @@ def state(name: str) -> str:
     return next((v.get("status", "") for v in vms() if v["name"] == name), "")
 
 
-def wait_for_slot(max_wait: float = 2 * 3600, poll: float = 15) -> None:
-    """等到正在跑的 VM 少于两台（CI 的 job 不打断，等它跑完）。和 CI 的 VM 同时开着没关系：lume 的 vmnet 里 VM 之间二层就不通
-    （11-09 实测，ARP 都解析不到），出版镜像也关了 SSH、没有免密 sudo、口令是随机的。"""
+def host_vm_owners() -> list:
+    """整台机器上正在跑的 VM 进程各是哪个账户的（一台 VM 一项）。看不了（ps 出错）就是空，只靠 lume ls。"""
+    try:
+        out = subprocess.run([PS, "-axo", "user=,comm="], capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    owners = []
+    for line in (out or "").splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2 and os.path.basename(parts[1].strip()) == VZ_PROC:
+            owners.append(parts[0])
+    return owners
+
+
+def running_vms() -> tuple:
+    """(整台机器上在跑的 VM 台数, 说明)：本账户 lume ls 里没停的，和整机的 VM 进程数，取大的（只会多算、不会少算）。"""
+    live = [v["name"] for v in vms() if v.get("status") != "stopped"]
+    owners = host_vm_owners()
+    by = {}
+    for u in owners:
+        by[u] = by.get(u, 0) + 1
+    desc = f"本账户 lume：{', '.join(live) or '无'}；整机 VM 进程 {len(owners)} 个" + \
+        (f"（{', '.join(f'{u} {n}' for u, n in sorted(by.items()))}）" if by else "")
+    return max(len(live), len(owners)), desc
+
+
+def wait_for_slot(max_wait: float = MAX_WAIT, poll: float = 15) -> None:
+    """等到整台机器上正在跑的 VM 少于两台（CI 的 job、别的账户的 VM 都不打断，等它们跑完）。和 CI 的 VM 同时开着没关系：lume 的
+    vmnet 里 VM 之间二层就不通（11-09 实测，ARP 都解析不到），出版镜像也关了 SSH、没有免密 sudo、口令是随机的。"""
     t0 = time.time()
     told = False
     while True:
-        live = [v["name"] for v in vms() if v.get("status") != "stopped"]
-        if len(live) < MAX_VMS:
+        n, desc = running_vms()
+        if n < MAX_VMS:
             return
         if time.time() - t0 > max_wait:
-            raise Stop(f"等了 {int(max_wait / 60)} 分钟还是有 {len(live)} 台 VM 在跑（{', '.join(live)}）")
+            raise Stop(f"等了 {int(max_wait / 60)} 分钟还是有 {n} 台 VM 在跑（{desc}）")
         if not told:
-            say(f"已经有 {len(live)} 台 VM 在跑（{', '.join(live)}），等它们跑完")
+            say(f"已经有 {n} 台 VM 在跑（{desc}），等它们跑完")
             told = True
         time.sleep(poll)
 
@@ -301,21 +332,22 @@ class Job:
         hold = os.path.join(work_dir(), f"release-{os.getpid()}.hold")
         open(hold, "w").close()
         try:
+            waited = time.time()        # 等空位、撞上上限后回去再等，一共最多 MAX_WAIT
             wait_for_slot()
             say(f"{self.name}：从 {img} 克隆")
             lume("clone", img, self.name)
             try:
                 lume("set", self.name, "--cpu", str(config().get("cpu", 8)), "--memory", str(config().get("memory", "16GB")))
-                with open(os.path.join(self.dir, "lume-run.log"), "w") as log:
-                    subprocess.Popen([LUME, "run", self.name, "--no-display", "--shared-dir", f"{self.job}:ro", "--shared-dir", self.out],
-                                     stdout=log, stderr=log, stdin=subprocess.DEVNULL, env=ENV, start_new_session=True)
-                t0 = time.time()
-                time.sleep(20)
-                while state(self.name) != "stopped":
-                    if time.time() - t0 > timeout:
-                        lume("stop", self.name, check=False)
-                        raise Stop(f"{self.name}：{timeout // 60} 分钟没编完，停了")
-                    time.sleep(10)
+                while True:
+                    t0 = self._start(timeout)
+                    if not self._hit_limit():
+                        break
+                    left = MAX_WAIT - (time.time() - waited)
+                    if left <= 0:
+                        raise Stop(f"{self.name}：等了 {MAX_WAIT // 60} 分钟，lume 还是说 VM 台数超了上限")
+                    say(f"{self.name}：lume 说 VM 台数超了上限（别的账户的 VM 也算），回去等空位再起")
+                    lume("stop", self.name, check=False)
+                    wait_for_slot(max_wait=left)
                 say(f"{self.name}：跑完，{int(time.time() - t0)} 秒")
             finally:
                 for args in (("stop", self.name), ("delete", self.name, "--force")):
@@ -331,6 +363,30 @@ class Job:
             raise Stop(f"{self.name}：VM 里退出码 {rc or '（没有，VM 没跑到最后）'}，完整日志 {os.path.join(self.out, 'run.log')}")
         shutil.rmtree(self.job, ignore_errors=True)      # 输入删掉；out/ 的产物调用方拷回去以后 trim() 删，日志和记录留着
         return self.out
+
+    def _start(self, timeout: int) -> float:
+        """起这台 VM、等它停下（超时就停掉、抛 Stop）。返回起的时间。lume run 的输出每次重写 lume-run.log。"""
+        with open(os.path.join(self.dir, "lume-run.log"), "w") as log:
+            self.proc = subprocess.Popen([LUME, "run", self.name, "--no-display", "--shared-dir", f"{self.job}:ro", "--shared-dir", self.out],
+                                         stdout=log, stderr=log, stdin=subprocess.DEVNULL, env=ENV, start_new_session=True)
+        t0 = time.time()
+        time.sleep(20)
+        while state(self.name) != "stopped":
+            if time.time() - t0 > timeout:
+                lume("stop", self.name, check=False)
+                raise Stop(f"{self.name}：{timeout // 60} 分钟没编完，停了")
+            time.sleep(10)
+        return t0
+
+    def _hit_limit(self) -> bool:
+        """VM 没跑到最后（out/ 里没有 rc）、lume run 的输出里是台数上限的报错：这一次没起来，不是编失败了。"""
+        if os.path.exists(os.path.join(self.out, "rc")):
+            return False
+        try:
+            self.proc.wait(60)          # 等 lume run 退出，报错才写全
+        except subprocess.TimeoutExpired:
+            pass
+        return bool(LIMIT.search(_read(os.path.join(self.dir, "lume-run.log"))))
 
     def trim(self) -> None:
         """产物已经拷回宿主机：out/ 里只留 run.log、rc、job.json、sdk.txt。"""

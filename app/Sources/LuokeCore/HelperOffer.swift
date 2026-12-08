@@ -26,7 +26,8 @@ enum HelperOffer {
             add(accessory) { SearchActivation.show() }
         case ScanHelper.accessory:
             guard PermissionWindow.item(app: accessory, id: "fda") != nil else { return }      // 没有这一项时 show 直接当用户点了开启
-            add(accessory) { PermissionWindow.show(app: accessory, id: "fda", enabling: true, done: { ScanHelper.enable { _ in } }) }
+            add(accessory) { PermissionWindow.show(app: accessory, id: "fda", enabling: true, skipKeepsOff: true,
+                                                       done: { ScanHelper.enable { _ in } }) }
         default: break
         }
     }

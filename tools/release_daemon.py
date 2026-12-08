@@ -11,7 +11,8 @@
        /release … --no-eval 不评测：整版沿用上一版真评过的证据和开关，不比差异、不做发布后复测，发布说明写明（只给内部版）
        /release betaN[.M]           出 beta：上传成 luoke-releases 的**草稿**（11-25），对外什么都不变；草稿建好就回复地址
        /release betaN[.M] --publish 负责人看过草稿后转正（tools/release_finalize.py：核附件、写 ClamAV 源码索引、转正并设为最新）
-       /release betaN[.M] --discard 不发了：删掉草稿（已转正的不碰），修好后照常 /release betaN 重出
+       /release betaN[.M] --discard 不发了：删掉草稿（已转正的不碰），修好后照常 /release betaN 重出。只删流水线记着的那个草稿；
+                                    没有记录、或者记着的已经不在时只列出同名草稿、不删，确认要删再发 --discard --all-drafts
                                     这两条只认负责人本人，不排队、马上做（正在出的版不受影响）
        /release betaN[.M] --reuse-rc  beta 沿用它最近一个候选版的评测证据：逐格核过（配件、主控代码、引擎、评测表、题集都没变）才沿用，
                                     只差主控代码的格子每档先跑金丝雀、和候选版逐字节比，一样才沿用；其余照旧评；配件和引擎照旧现打。默认不开（beta 全评）。--accept 续跑接着沿用，不带开关重发就全评；
@@ -193,10 +194,14 @@ def parse_request(c: dict, allowed: set, owner, rc_senders: set = frozenset(), c
     if no_eval and (rcs or betas):
         return {"reject": "--no-eval 只给内部版：beta 和候选版一律全评"}
     final = [a for a in args if a in FINALIZE]
-    if final and (len(final) > 1 or len(betas) != 1 or len(args) != 2):
-        return {"reject": "转正、删草稿写成 /release betaN[.M] --publish 或 /release betaN[.M] --discard，不带别的"}
+    all_drafts = "--all-drafts" in args
+    if final and (len(final) > 1 or len(betas) != 1 or len(args) != 2 + all_drafts or (all_drafts and final[0] != "--discard")):
+        return {"reject": "转正、删草稿写成 /release betaN[.M] --publish 或 /release betaN[.M] --discard（没有记录时删所有同名草稿再加 --all-drafts），不带别的"}
+    if all_drafts and not final:
+        return {"reject": "--all-drafts 只跟 --discard 一起用：/release betaN[.M] --discard --all-drafts"}
     if final:
-        return {"finalize": FINALIZE[final[0]], "tag": betas[0], "by": who, "comment": c["id"]}     # beta 已经只认负责人本人
+        return {"finalize": FINALIZE[final[0]], "tag": betas[0], "by": who, "comment": c["id"],     # beta 已经只认负责人本人
+                **({"all_drafts": True} if all_drafts else {})}
     reuse_rc = "--reuse-rc" in args
     if reuse_rc and not betas:
         return {"reject": "--reuse-rc 只给 beta：/release betaN[.M] --reuse-rc（沿用它最近一个候选版的评测证据）"}
@@ -542,7 +547,8 @@ def start_build(req: dict, st: dict) -> None:
     reply(f"开始出 **{tag}**" + ("（接着上次停下的地方）" if resume else "") + "：" +
           "、".join(f"{k} {v[:7]}" for k, v in pins.items()) + ("。空跑：只出不传。" if os.environ.get("LUOKE_RELEASE_DRYRUN") == "1" else "。")
           + ("不评测：沿用上一版真评过的证据和开关。" if req.get("no_eval") else "")
-          + reuse_note(req, recorded_rc))
+          + reuse_note(req, recorded_rc)
+          + (f"差异和开关对照 {prev}。" if prev else ""))     # 拿谁比每次都写出来（11-26 补审：出版历史只留 50 条，找不到候选版会落到内部版）
 
 
 def check_reuse_supported(core: str, tag: str, pin: str) -> None:
@@ -610,7 +616,23 @@ def note_draft(st: dict) -> None:
     run["draft_noted"] = True
     tag = run["tag"]
     reply(f"**{tag}** 的草稿建好了：{d.get('url', '')}（对外还看不到）。发布后的复测接着跑，不用等它：负责人看过后发 "
-          f"`/release {tag} --publish` 转正；不发了发 `/release {tag} --discard` 删掉草稿。")
+          f"`/release {tag} --publish` 转正；不发了发 `/release {tag} --discard` 删掉草稿。" + public_diff(tag))
+
+
+def public_diff(tag: str) -> str:
+    """转正前给负责人看的一份「和上一个对外的 beta 比」（release_finalize.py compare，只看、不拦）：回复里接在后面的一段；出错照实说一句"""
+    try:
+        r = subprocess.run([PY, "-B", os.path.join(ROOT, "tools", "release_finalize.py"), "compare", tag, "--root", CORE], cwd=ROOT,
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300,
+                           env=dict(os.environ, LC_ALL="en_US.UTF-8"))
+        out = (r.stdout or "") + (r.stderr or "")
+    except subprocess.TimeoutExpired:
+        out = ""
+    msg = next((ln[3:] for ln in reversed(out.splitlines()) if ln.startswith("=> ")), "")
+    if not msg:
+        log(f"compare {tag}：{out.strip()[-300:]}")
+        return "\n\n和上一个对外的 beta 的对比没出来（见守护进程日志），不影响转正。"
+    return "\n\n" + msg
 
 
 def finalize(req: dict, st: dict) -> None:
@@ -627,7 +649,8 @@ def finalize(req: dict, st: dict) -> None:
             return
     log(f"{action} {tag}（{req.get('by')}）")
     try:
-        r = subprocess.run([PY, "-B", os.path.join(ROOT, "tools", "release_finalize.py"), action, tag, "--root", CORE], cwd=ROOT,
+        r = subprocess.run([PY, "-B", os.path.join(ROOT, "tools", "release_finalize.py"), action, tag, "--root", CORE]
+                           + (["--all-drafts"] if req.get("all_drafts") else []), cwd=ROOT,
                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=900,
                            env=dict(os.environ, LC_ALL="en_US.UTF-8"))
         out, rc = (r.stdout or "") + (r.stderr or ""), r.returncode
@@ -712,7 +735,8 @@ def finish_build(st: dict) -> None:
         reply(f"**{tag}** 出好了" + (f"，已转正：{pub.get('url', '')}" if pub else f"（草稿，还没转正）：{draft.get('url', '')}") +
               ("（发布后的复测被新的请求打断，下一版接着补）" if run.get("preempted") else "") + "\n\n" + summ +
               f"\n\n完整的流程报告在 luoke-core 的 `releases/{tag}/report.md`。" +
-              ("" if pub else f"\n\n负责人看过草稿后发 `/release {tag} --publish` 转正；不发了发 `/release {tag} --discard` 删掉草稿。"))
+              ("" if pub else f"\n\n负责人看过草稿后发 `/release {tag} --publish` 转正；不发了发 `/release {tag} --discard` 删掉草稿。"
+               + ("" if run.get("draft_noted") else public_diff(tag))))
     elif ok:
         if not cand and os.environ.get("LUOKE_RELEASE_DRYRUN") != "1":
             repo = "luokelabs/luoke-releases" if BETA.match(tag) else "luokelabs/luoke-internal-builds"     # luoke-core#36

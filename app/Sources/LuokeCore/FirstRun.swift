@@ -300,7 +300,7 @@ final class FirstRunModel: ObservableObject {
         var names: [String] = []
         if let up = upgrade, Manifests.hasRelease {
             // 升级：只补引擎包没装的（版本变了就是没装）、本档还没有的模型；数据和已有的模型不动。
-            // 应用不在这里换（早会 #13：螺壳和应用各自升级）：有新版的在「应用」页里单独升，旧版靠验证记录照常能用
+            // 应用不在这里换（早会 #13：螺壳和应用各自升级）：有新版的在「应用」页里单独升，旧版照常能用（主控不核配件版本）
             p.append(PlanRow(name: "螺壳", detail: "\(up.from) → \(up.to)", size: "已换好"))
             if !Manifests.engineInstalled(), Manifests.items()["engine"] != nil {
                 p.append(PlanRow(name: "推理引擎", detail: engineLabel(), size: Diagnostics.humanSize(Manifests.itemSize("engine"))))
@@ -402,9 +402,11 @@ final class FirstRunModel: ObservableObject {
             return
         }
         var opened = Set<String>()
+        var last: [String: Any] = [:]
         while true {
             Thread.sleep(forTimeInterval: 1)
             guard let (_, st) = try? client.request("GET", "/status"), let dl = st["downloads"] as? [String: [String: Any]] else { continue }
+            last = st
             var lines: [String] = []
             var allDone = true
             for name in names {
@@ -446,6 +448,9 @@ final class FirstRunModel: ObservableObject {
             }
         }
         DispatchQueue.main.async {
+            // 和换到试跑这一步一起换上刚下完时主控的状态：定时刷新留下的快照最多旧 3 秒，里面还是上一次试跑的结论，
+            // 重试下完引擎包时会闪一下「没通过」。主控下完模型、引擎包就不再报旧结论，等重新试跑的结果
+            HubModel.shared.status = HubStatus(json: last)
             self.step = .smoke
         }
     }
@@ -505,12 +510,25 @@ final class FirstRunModel: ObservableObject {
         if !missing.isEmpty { progress += "\n来源目录里没有：" + missing.joined(separator: "、") + "（相关任务会显示需下载）" }
     }
 
-    /// 冒烟检查没通过（例如网络或内存一时的问题）：让主控再做一次，结果从 /status 的 smoke 回来
-    func rerunSmoke() {
+    /// 冒烟检查没通过（例如网络或内存一时的问题）：让主控再做一次，结果从 /status 的 smoke 回来。
+    /// 主控接下以后马上换上它此刻的状态再 then：定时刷新留下的快照里还是上一次的「没通过」，升级卡片点了重试会马上又失败
+    func rerunSmoke(then: (() -> Void)? = nil) {
         progress = "正在重新检查…"
         DispatchQueue.global().async {
-            do { _ = try HubModel.shared.client.request("POST", "/smoke", body: [:]) }
-            catch { DispatchQueue.main.async { self.progress = "没能发起：" + ((error as? HubError)?.message ?? error.localizedDescription) } }
+            let client = HubModel.shared.client
+            do {
+                _ = try client.request("POST", "/smoke", body: [:])
+                let st = try? client.status()
+                DispatchQueue.main.async {
+                    if let st { HubModel.shared.status = st }
+                    then?()
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.progress = "没能发起：" + ((error as? HubError)?.message ?? error.localizedDescription)
+                    then?()
+                }
+            }
         }
     }
 

@@ -14,6 +14,9 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from luoke_core import download  # noqa: E402
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import model_files  # noqa: E402  出清单前核对模型目录里只有认识的文件
+
 
 def main():
     ap = argparse.ArgumentParser()
@@ -29,7 +32,13 @@ def main():
         print(f"{name}: {kind} {version}，{download.item_total(items[name]) / 2**20:.1f} MB")
     for spec in a.model:
         name, src, base = spec.split("=", 2)
+        bad, digests = model_files.inspect(src)
+        if bad:
+            sys.exit(f"{name} 的模型目录 {src} 不能出清单：\n  " + "\n  ".join(bad))
         item = download.make_item_from_dir(src, name, "model", a.release, base if "{path}" not in base else base.rsplit("/{path}", 1)[0])
+        changed = model_files.drift(item, digests)      # 核对和算哈希是两遍读盘：中间目录被改了就不出
+        if changed:
+            sys.exit(f"{name} 的模型目录 {src} 在核对之后变了，不出清单：\n  " + "\n  ".join(changed))
         if "{path}" in base:
             item["urls"] = [base]
         items[name] = item

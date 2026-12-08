@@ -134,7 +134,7 @@ class PublicSyncTest(unittest.TestCase):
         self.assertIn("本机路径", out)
         self.assertEqual(self.head(self.pub, "main"), self.initial)
         write(self.work, "pkg/b.py", "# measured on the test machine\n")
-        write(self.work, "docs/x.md", f"path {HOME}/me/luoke\n")                    # 文档里的示例路径不算
+        write(self.work, "docs/x.md", f"path {HOME}/me/luoke\nshared {HOME}/Shared/luoke\n")   # 文档里的示例路径、系统公用目录不算
         commit(self.work, "clean")
         self.assertEqual(self.run_cmd("scan")[0], 0)
 
@@ -422,11 +422,14 @@ class PublicSyncTest(unittest.TestCase):
         caught = [f"qq 2847{'1'*6}{at}qq.com", f"mail ops{at}luoke.ai", "host build." + "lay" + "2.dev",
                   f"see https://{org}luoke-brand/issues/3", f"git{at}github.com:luoke" + "labs/luoke-core-priv" + "ate.git", "素材在 luoke" + "labs/luoke-brand",
                   "api.github.com/repos/luoke" + "labs/luoke-brand/issues", f"https://{org}content", f"ops{at}mail.luoke.ai", f"abc2024{at}vip.qq.com",
-                  f"https://{org}luoke-scan-priv" + "ate/issues", f"https://{org}luoke-agent-priv" + "ate/issues/3", "见 luoke-search-priv" + "ate#12", "hf_" + "a1B2" * 9, "sk-ant-" + "api03-" + "x" * 30, "sk-proj-" + "Ab3" * 15, "AKIA" + "Z3X9" * 4]
+                  f"https://{org}luoke-scan-priv" + "ate/issues", f"https://{org}luoke-agent-priv" + "ate/issues/3", "见 luoke-search-priv" + "ate#12", "hf_" + "a1B2" * 9, "sk-ant-" + "api03-" + "x" * 30, "sk-proj-" + "Ab3" * 15, "AKIA" + "Z3X9" * 4,
+                  f"https://{org}luoke-bench-extra", f"https://{org}qwen3x5-9b-ane"]
         passed = [f"12345678{at}qq.com", f"me{at}gmail.com", public_sync.EXPORT_EMAIL, f"https://{org}luoke-core/issues/36",
                   f"{org}luoke-mem.git", f"https://{org}luoke-releases/releases", f"https://{org}luoke", f"见 https://{org}luoke-core.",
                   f"{org}luoke-mem.git.", f"https://{org}luoke-scan/issues", f"https://{org}luoke-agent/issues/3", f"{org}luoke-search.git", "https://huggingface.co/luoke" + "labs/Qwen3.5-9B-4bit/resolve/4ddb381/{path}", "sk-abc123def456ghi789jkl0",
-                  "AKIA" + "IOSFODNN7EXAMPLE", "AKIA" + "ABCDEFGHIJKLMNOP", "luoke-agent 的主界面"]
+                  "AKIA" + "IOSFODNN7EXAMPLE", "AKIA" + "ABCDEFGHIJKLMNOP", "luoke-agent 的主界面",
+                  f"https://{org}luoke-bench", f"{org}luoke-research/blob/main/README.md", f"https://{org}macaq-mlx.",
+                  f"https://{org}qwen3.5-9b-ane", f"https://{org}gemma4-31b-ane/issues/1"]
         files = {f"c{i}.md": (s.encode() + b"\n", 0o644) for i, s in enumerate(caught)}
         files.update({f"p{i}.md": (s.encode() + b"\n", 0o644) for i, s in enumerate(passed)})
         files["gbk.txt"] = (("称呼：" + public_sync._OWNER_WORD + "\n").encode("gbk"), 0o644)   # 不是 UTF-8 的照样查

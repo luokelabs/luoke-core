@@ -25,8 +25,9 @@ from mlx_lm import load
 from mlx_lm.models.cache import ArraysCache, KVCache, make_prompt_cache
 
 try:
+    from luoke_core.worker import loadguard
     from luoke_core.worker.textops import hit_stop, neutralize, token_texts, tokenizer_markers
-except ImportError:      # 工作进程跑在引擎包的 Python 里，luoke_core 不在它的路径上：按文件名读旁边的 textops.py
+except ImportError:      # 工作进程跑在引擎包的 Python 里，luoke_core 不在它的路径上：按文件名读旁边的 textops.py、loadguard.py
     import importlib.util as _ilu
     import os as _os
     _spec = _ilu.spec_from_file_location("luoke_textops", _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "textops.py"))
@@ -34,8 +35,13 @@ except ImportError:      # 工作进程跑在引擎包的 Python 里，luoke_cor
     _spec.loader.exec_module(_textops)
     hit_stop, token_texts = _textops.hit_stop, _textops.token_texts
     neutralize, tokenizer_markers = _textops.neutralize, _textops.tokenizer_markers
+    _spec = _ilu.spec_from_file_location("luoke_loadguard", _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "loadguard.py"))
+    loadguard = _ilu.module_from_spec(_spec)
+    _spec.loader.exec_module(loadguard)
 
 PREFIX = "\n"
+MODEL_TYPE = "qwen3_5"       # 只加载这一种（Qwen3.5-0.8B-Base）：mlx-lm 按 model_type 和 architectures 选加载类，见 loadguard
+ARCHITECTURES = ("Qwen3_5ForConditionalGeneration",)
 MARKERS: list = []     # 模型分词器里的记号（main 里读）：配件的前文和候选先中和再分词，免得一封邮件里夹的 <|endoftext|> 被认成真的控制 token
 
 
@@ -264,7 +270,14 @@ def main():
                          "开发机上 20 小时涨到 8 GB（2026-10-14，luoke-ime 发现）；1 GB 时连续打分约 2.5 GB、慢 1–2 ms")
     a = ap.parse_args()
     mx.set_cache_limit(max(64, a.cache_mb) * 2**20)
-    model, tok = load(a.model_dir)
+    try:
+        loadguard.check_model_dir(a.model_dir, MODEL_TYPE, architectures=ARCHITECTURES)
+    except loadguard.RemoteCodeRefused as e:
+        print(json.dumps({"ready": False, "error": f"{type(e).__name__}: {e}"[:300]}, ensure_ascii=False), flush=True)
+        return 1
+    # 分词器显式 False：不传时 transformers 碰上 auto_map 会在 stdin 上问 y/N，而 stdin 是主控发请求的管道
+    with loadguard.no_remote_code():
+        model, tok = load(a.model_dir, tokenizer_config={"trust_remote_code": False}, trust_remote_code=False)
     MARKERS[:] = tokenizer_markers(a.model_dir)
     store = PrefixStore(model, size=max(1, a.snapshots))
     score(model, tok, "预热", ["一下", "已下"], store)
@@ -314,4 +327,4 @@ def handle(req: dict, model, tok, store) -> None:
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -67,7 +67,7 @@ def idle(tl: dict) -> float:
 
 
 def timings(tag: str) -> list:
-    """evidence/timing-*.jsonl 里的每一段：kind 是 hub（实验室主控起来）或 cell（一格评测）。"""
+    """evidence/timing-*.jsonl 里的每一段：kind 是 hub（实验室主控起来）、cell（一格评测）或 gpu_lock（开评前拿 GPU 锁的结果）。"""
     out = []
     for p in sorted(glob.glob(os.path.join(ROOT, "releases", tag, "evidence", "timing-*.jsonl"))):
         with open(p, encoding="utf-8") as f:
@@ -177,6 +177,8 @@ def summary(tag: str, prev: str = None) -> list:
             sl = slower({cell_name(k): x["secs"] for k, x in cur.items()}, {cell_name(k): x["secs"] for k, (_t, x) in was.items()})
             if sl:
                 lines.append("比上次评明显变慢的格：" + "、".join(f"{n} {fmt(t)}（上次 {fmt(p)}）" for n, t, p in sl) + "。")
+    for tier, notes in sorted(gpu_contended(tag).items(), key=lambda x: int(x[0])):
+        lines.append(f"{tier} GB 档评测期间 GPU 锁不全在出版手里（{'；'.join(notes)}）：照评了，这一档的用时数字不能和别的版比。")
     ne = not_evaluated(tag)
     if ne:
         lines.append("没评成（沿用上一版的开关）：" + "、".join(f"{t} {g} GB" for t, g in ne) + "。")
@@ -189,6 +191,19 @@ def summary(tag: str, prev: str = None) -> list:
     if tl.get("failed"):
         lines.append("停在：" + tl["failed"])
     return lines
+
+
+def gpu_contended(tag: str) -> dict:
+    """{档: [说明]}：评测期间 GPU 锁不全在出版手里的档（tools/release.py 照评，记 kind=gpu_lock）：
+    contended = 开评时在别人手里，lost = 拿到了、评完时已经不是自己的（到点失效或被人拿走）。"""
+    out: dict = {}
+    for x in timings(tag):
+        if x.get("kind") == "gpu_lock" and x.get("state") in ("contended", "lost"):
+            note = f"开评时：{x.get('holder')}" if x["state"] == "contended" else f"评完时：{x.get('holder')}"
+            got = out.setdefault(str(x["tier"]), [])
+            if note not in got:
+                got.append(note)
+    return out
 
 
 def not_evaluated(tag: str) -> list:

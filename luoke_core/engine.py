@@ -9,6 +9,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import re
 import secrets
 import signal
 import socket
@@ -63,6 +64,59 @@ def is_engine_version(name: str) -> bool:
     return any(name.startswith(prefix) for prefix, _ in PACKAGES)
 
 
+# 螺壳引擎 serve 的默认开关（引擎 763abf3 起认 --calibrate-drafts）：草稿最多 16 个、加载时量这台机器上带几个划算、
+# 带 JSON Schema 的输出写成紧凑 JSON。配方 engine.serve_args 给了就用配方的。oMLX 不认这些，不传
+LUOKE_ENGINE_SERVE_ARGS = ("--draft-tokens", "16", "--calibrate-drafts", "--json-compact")
+
+UNKNOWN_ARG = re.compile(r"不认识的参数：(--[\w-]+)")
+
+
+def drop_flag(args, flag: str) -> list:
+    """从 serve 开关里去掉一个开关连同它后面的值（["--a", "1", "--b"] 去掉 --a 得 ["--b"]）"""
+    out: list = []
+    skip = False
+    for a in args:
+        if a.startswith("--"):
+            skip = a == flag
+        if not skip:
+            out.append(a)
+    return out
+
+
+REGISTERED_PREFIX = "user-"          # 旧版本机端点登记的用户模型放在模型目录的 user-<名字> 下
+RETIRED_DIR = "retired-user-models"
+
+
+def registered_model(model_id: str) -> bool:
+    """引擎列出的这个模型是不是旧版登记留下的 user-<名字>：那些权重没按发布清单核过哈希，主控一律不认"""
+    return model_id.rstrip("/").rsplit("/", 1)[-1].startswith(REGISTERED_PREFIX)
+
+
+def retire_registered_models(model_dir: str, log: Callable[[str], None]) -> list:
+    """起引擎前把旧版登记留下的 user-<名字>（克隆，或指向用户原目录的链接）挪出模型目录，不删：引擎看不见它们，
+    也就不读里面的 config.json。挪到模型目录旁边的 retired-user-models/（正式版和开发实例里就是主控环境，同一个卷，只是改名）；
+    链接挪的是链接本身，用户的原目录不动。挪不动的记一笔，留在原处（resolve 照样不认它）。返回挪走的名字。"""
+    try:
+        names = sorted(n for n in os.listdir(model_dir) if n.startswith(REGISTERED_PREFIX))
+    except OSError:
+        return []
+    dest_dir = os.path.join(os.path.dirname(os.path.abspath(model_dir)), RETIRED_DIR)
+    moved = []
+    for n in names:
+        dst = os.path.join(dest_dir, n)
+        if os.path.lexists(dst):
+            dst += f".{int(time.time())}"
+        try:
+            os.makedirs(dest_dir, exist_ok=True)
+            os.rename(os.path.join(model_dir, n), dst)
+            moved.append(n)
+        except OSError as e:
+            log(f"could not move registered model {n} out of the model dir: {type(e).__name__}")
+    if moved:
+        log(f"moved {len(moved)} registered model(s) out of the model dir to {dest_dir} (not served)")
+    return moved
+
+
 def native_engine(app: str) -> Optional[str]:
     """引擎包是螺壳引擎（luoke-engine，一个可执行文件，不带 Python）时返回它的路径；是 oMLX 的包返回 None。
     螺壳引擎认现在这套 serve 参数（--no-cache、--no-hf-cache、--log-level 认下来不起作用），密钥同样从 settings.json 读；
@@ -75,8 +129,11 @@ def native_engine(app: str) -> Optional[str]:
 
 class Engine:
     def __init__(self, app: str, base_path: str, model_dir: str, guard_gb: float, log_level: str = "warning",
-                 log: Optional[Callable[[str], None]] = None):
-        self.cli = native_engine(app) or os.path.join(app, "Contents/MacOS/omlx-cli")
+                 log: Optional[Callable[[str], None]] = None, serve_args: Optional[list] = None):
+        self.native = native_engine(app)
+        self.cli = self.native or os.path.join(app, "Contents/MacOS/omlx-cli")
+        # 螺壳引擎多给的 serve 开关（配方 engine.serve_args，没写用 LUOKE_ENGINE_SERVE_ARGS）；oMLX 一个不加
+        self.serve_args = [str(a) for a in (serve_args if serve_args is not None else LUOKE_ENGINE_SERVE_ARGS)] if self.native else []
         self.base_path = base_path
         self.model_dir = model_dir
         self.guard_gb = guard_gb
@@ -87,7 +144,6 @@ class Engine:
         self.proc: Optional[subprocess.Popen] = None
         self.ready = False          # 进程在跑且 /v1/models 已经能应答（alive 只说进程还在）
         self.loaded: Optional[str] = None
-        self.extras: set = set()      # 和底座一起放得下、跟着加载的模型（本机端点登记的小模型）；不占"当前模型"那一格
         self.unloaded_at = 0.0        # 最近一次卸模型的时刻：卸完以后 Metal 要几秒才把 wired 内存还回来（core#43）
         self.loading = False
         self.lock = threading.Lock()
@@ -97,12 +153,12 @@ class Engine:
     # ---- 进程 ---------------------------------------------------------------------------------------
     def start(self, wait_models: Optional[list] = None, timeout: float = 180) -> list:
         os.makedirs(self.base_path, exist_ok=True)
+        retire_registered_models(self.model_dir, self.log)
         self.ready = False
         if self.proc is not None:           # 重启：换个端口和 key，别和没死透的旧进程撞上
             self.port = _free_port()
             self.key = secrets.token_hex(16)
             self.loaded = None
-            self.extras.clear()
         for name in ("settings.json", "model_settings.json"):
             # oMLX 会把命令行写进 settings.json，每次整份重置；model_settings.json 存每个模型的设置（含 trust_remote_code），
             # 主控从不需要它，一起清掉，免得被人改成 true 后带着跑（审查 2026-10-17）
@@ -121,6 +177,7 @@ class Engine:
                "--host", "127.0.0.1", "--port", str(self.port),
                "--no-cache", "--no-hf-cache", "--memory-guard-gb", str(self.guard_gb),
                "--log-level", self.log_level]
+        cmd += self.serve_args
         env = {k: v for k, v in os.environ.items() if not (k.startswith("HF_") or k.startswith("OMLX_"))}
         env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
         env["HF_HUB_OFFLINE"] = "1"     # 模型都在本机，下载归主控：找不到就报错，不去 Hugging Face 找
@@ -132,11 +189,19 @@ class Engine:
         ids: list = []
         while time.time() - t0 < timeout:
             if self.proc.poll() is not None:
+                # 旧的螺壳引擎不认某个 serve 开关（763abf3 之前不认 --calibrate-drafts）：去掉它再起，别让引擎起不来
+                flag = self._unknown_serve_flag(logf.name)
+                if flag:
+                    self.log(f"engine does not know {flag}; starting without it")
+                    self.serve_args = drop_flag(self.serve_args, flag)
+                    logf.close()
+                    self.proc = None
+                    return self.start(wait_models, timeout)
                 raise EngineError(f"引擎没起来（退出码 {self.proc.returncode}），看 {logf.name}")
             try:
                 ids = self.models()
-                # 模型发现比服务就绪晚：大模型要再等它出现
-                if not wait_models or all(any(w == i or w in i for i in ids) for w in wait_models):
+                # 模型发现比服务就绪晚：大模型要再等它出现（旧版登记的 user-<名字> 不算）
+                if not wait_models or all(any(w == i or w in i for i in ids if not registered_model(i)) for w in wait_models):
                     ok = self.check_port()
                     self.port_check = ((self.proc.pid, self.port), ok)
                     if ok is False:
@@ -152,8 +217,19 @@ class Engine:
         self.stop()      # 进程还在、却一直没就绪：停掉，"没在运行"才有人重启（主控的 _check_engine），不会卡在"正在启动"
         raise EngineError("引擎启动超时")
 
+    def _unknown_serve_flag(self, log_path: str) -> Optional[str]:
+        """引擎刚退出时日志最后说不认识的那个开关，是主控多给的 serve 开关之一才算"""
+        try:
+            with open(log_path, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                f.seek(max(0, f.tell() - 4096))
+                tail = f.read().decode("utf-8", "replace")
+        except OSError:
+            return None
+        hits = UNKNOWN_ARG.findall(tail)
+        return hits[-1] if hits and hits[-1] in self.serve_args else None
+
     def stop(self) -> None:
-        self.extras.clear()
         p = self.proc
         if p and p.poll() is None:
             p.terminate()
@@ -255,8 +331,14 @@ class Engine:
         return [m["id"] for m in json.loads(body)["data"]]
 
     def resolve(self, want: str) -> Optional[str]:
-        for m in self.models():
-            if m == want or m.endswith("/" + want) or want in m:
+        """配方里的模型目录名在引擎里的 id：先找完全相等、以 /<名字> 结尾的，找不到才退到包含；旧版登记的 user-<名字> 一律不认
+        （登记过自己那份底座的，盘上留着 user-<底座目录名>，包含判断对它也成立）"""
+        ids = [m for m in self.models() if not registered_model(m)]
+        for m in ids:
+            if m == want or m.endswith("/" + want):
+                return m
+        for m in ids:
+            if want in m:
                 return m
         return None
 
@@ -285,18 +367,10 @@ class Engine:
 
     def load(self, model: str) -> float:
         """阻塞到加载完；返回秒数。507 = 内存放不下。
-        一次只留一个生成模型（底座或用户登记的本机模型，ADR 0014 修订"给高级用户的本机端点"）：别的先卸掉，内存只由主控一处管。"""
+        一次只留一个生成模型：别的先卸掉，内存只由主控一处管。"""
         with self.lock:
             if self.loaded == model:
                 return 0.0
-            for x in list(self.extras):          # 独占加载：一起放着的也先卸
-                try:
-                    self._unload(x)
-                except Exception as e:  # noqa: BLE001
-                    self.log(f"unload {x} failed: {e}")
-                self.extras.discard(x)
-                self.unloaded_at = time.time()
-                self.log(f"unloaded {x} (making room for {model})")
             if self.loaded:
                 prev = self.loaded
                 try:
@@ -321,26 +395,6 @@ class Engine:
             self.log(f"loaded {model} in {self.load_secs}s")
             return self.load_secs
 
-    def load_extra(self, model: str) -> float:
-        """和现在的模型一起加载（调用方先算好放得下）：不卸任何东西。返回秒数；507 = 放不下。"""
-        with self.lock:
-            if model == self.loaded or model in self.extras:
-                return 0.0
-            self.loading = True
-            t0 = time.time()
-            try:
-                st = self._model_op(model, "load")
-            finally:
-                self.loading = False
-            if st == 507:
-                raise EngineError("too_large")
-            if st != 200:
-                raise EngineError(f"load {st}")
-            self.extras.add(model)
-            secs = round(time.time() - t0, 1)
-            self.log(f"loaded {model} alongside {self.loaded} in {secs}s")
-            return secs
-
     def unload(self, model: Optional[str] = None) -> bool:
         """卸掉模型；真的卸了返回 True（并发时第二个调用等到锁已经没东西可卸，返回 False，调用方据此别重复记日志）。"""
         with self.lock:
@@ -353,7 +407,6 @@ class Engine:
                 self.log(f"unload {m} failed: {e}")
             if self.loaded == m:
                 self.loaded = None
-            self.extras.discard(m)
             self.unloaded_at = time.time()
             self.log(f"unloaded {m}")
             return True

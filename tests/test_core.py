@@ -32,6 +32,17 @@ from luoke_core.proxy import BadRequest, build_engine_payload, estimate_secs, ne
 from luoke_core.recipe import Recipe, RecipeError  # noqa: E402
 
 RECIPE = os.path.join(ROOT, "recipes", "dev.json")
+# 开发配方换成螺壳引擎以后，测 oMLX 那条路的测试用这一段引擎（beta2 之前开发配方里的那段）
+OMLX_ENGINE = {"version": "omlx-0.7.2", "app": "/Applications/oMLX.app",
+               "python": "Contents/Resources/Python/cpython-3.11/bin/python3.11",
+               "site": "Contents/Resources/Python/framework-mlx-base/lib/python3.11/site-packages", "log_level": "info"}
+
+
+def omlx_recipe() -> Recipe:
+    """开发配方，引擎换回 oMLX"""
+    r = Recipe.load(RECIPE)
+    r.engine = dict(OMLX_ENGINE)
+    return r
 
 
 def _no_real_engine(self, *a, **k):
@@ -99,6 +110,17 @@ class RecipeTest(unittest.TestCase):
         self.assertFalse(r.version_verified("nobody", "1"))
         self.assertEqual(r.speed("qwen3.5-9b-4bit", "16", "prefill_tok_s", 1), 95)
         self.assertEqual(r.speed("qwen3.5-9b-4bit", "128", "prefill_tok_s", 1), 200)
+
+    def test_dev_recipe_pins_luoke_engine(self):
+        # 开发配方（出版的模板）钉的引擎：版本、tag v0.1.4 的完整提交号、起引擎的三个开关。换引擎、删开关都要改这里
+        eng = Recipe.load(RECIPE).engine
+        self.assertEqual(eng["version"], "luoke-engine-0.1.4")
+        self.assertRegex(eng["commit"], r"\A[0-9a-f]{40}\Z")
+        self.assertEqual(eng["commit"], "09778c96b2867298120f4f8e0617833f04710a54")
+        self.assertEqual(eng["serve_args"], ["--draft-tokens", "16", "--calibrate-drafts", "--json-compact"])
+        self.assertEqual(eng.get("log_level"), "info")
+        for k in ("app", "python", "site"):       # 只有 oMLX 那条路用
+            self.assertNotIn(k, eng)
 
     def test_bad_task_name(self):
         d = json.load(open(RECIPE))
@@ -1089,7 +1111,11 @@ class LabIsolationTest(unittest.TestCase):
 
     def test_lab_does_not_scan_real_accessory_dirs(self):
         with unittest.mock.patch.object(accessories, "DEFAULT_DIRS", [self._real_dirs_with_app()]):
-            self.assertIn(accessories.MEMORY_BUNDLE_ID, self.hub(lab=False).manifests)   # 正式实例照旧看得到
+            from luoke_core import download
+            with unittest.mock.patch.object(download, "check_app", return_value=None):      # 正式实例核过签名就看得到
+                h = self.hub(lab=False)
+                h.signatures.worker and h.signatures.worker.join(10)
+                self.assertIn(accessories.MEMORY_BUNDLE_ID, h.manifests)
             h = self.hub(lab=True)
             self.assertNotIn(accessories.MEMORY_BUNDLE_ID, h.manifests)                # 实验室实例看不到
             self.assertNotIn(accessories.MEMORY_BUNDLE_ID, h.scan_accessories())       # 采样线程、/accessories、/uninstall 走同一个
@@ -1866,6 +1892,52 @@ class HubUnitTest(unittest.TestCase):
         h.recipe.tasks["luoke-mem.typing"]["tiers"] = ["32", "128"]
         self.assertNotEqual(h.task_status("luoke-mem.typing")["status"], "unsupported")
 
+    def test_engine_guard_is_computed_for_this_machine(self):
+        """开发配方：32、128 档的引擎上限按这台机器的内存算 min(内存 − 4, Metal 上限)，16 档照旧写死 10；配方本身不被改写"""
+        for mem, (tier, gb) in {16: ("16", 10), 24: ("32", 18.2), 32: ("32", 25.0), 48: ("32", 37.9), 64: ("128", 51.2),
+                                128: ("128", 107.5), 256: ("128", 215.0)}.items():
+            with self.subTest(mem=mem):
+                h = self.make(mem)
+                self.assertEqual((h.tier_name, h.tier["guard_gb"], h.engine.guard_gb), (tier, gb, gb))
+        for mem, tier, gb in ((128, "32", 25.0), (64, "32", 25.0), (256, "32", 25.0), (128, "16", 10), (48, "16", 10)):
+            with self.subTest(mem=mem, tier=tier):                     # 大机器选低档：按那一档的标称内存算，和那一档的机器一样
+                h = self.make(mem)
+                h.restart_engine = lambda: None
+                h._base_present = lambda *a: True
+                h.apply_tier(tier)
+                self.assertEqual((h.tier["guard_gb"], h.engine.guard_gb), (gb, gb))
+        self.assertNotIn("guard_gb", h.recipe.tiers["32"])            # 配方本身不被改写
+        from luoke_core.hub import Hub
+        d = tempfile.mkdtemp()                                          # 重启时照存下的选择起：一起来就是 32 GB 机器上的数
+        os.makedirs(os.path.join(d, h.recipe.model(h.recipe.base_for("32"))["dir"]))
+        with open(os.path.join(d, "settings.json"), "w") as f:
+            json.dump({"tier": "32"}, f)
+        h = Hub(Recipe.load(RECIPE), d, d, lab=True, accessory_dirs=[d], mem_gb=128, smoke=False)
+        self.assertEqual((h.memory_tier, h.tier_name, h.tier["guard_gb"], h.engine.guard_gb), ("128", "32", 25.0, 25.0))
+
+    def test_tier_change_moves_the_engine_guard(self):
+        """换档：引擎的上限换成新档的（重启时按它起，再由 apply_budget 扣专用模型）；之前预算降过的上限不沿用"""
+        h = self.make(64)
+        h.restart_engine = lambda: None
+        h._base_present = lambda *a: True
+        h.engine.guard_gb = 40.4                                         # 预算扣过专用模型
+        h.apply_tier("32")
+        self.assertEqual((h.tier["guard_gb"], h.engine.guard_gb), (25.0, 25.0))   # 选低一档：封在 32 GB 机器上的数
+        h.apply_tier("16")
+        self.assertEqual((h.tier["guard_gb"], h.engine.guard_gb), (10, 10))
+        h.pending_tier = "128"                                           # 换档等的底座下好了（_after_downloads）
+        h._after_downloads({"items": {}}, [])
+        self.assertEqual((h.tier_name, h.engine.guard_gb), ("128", 51.2))
+
+    def test_lab_tier_guard_uses_the_tiers_own_memory(self):
+        """出版评测在大内存机器上按某一档跑（--tier）：引擎的上限按那一档的标称内存算，不按评测机的；评测机比那一档小时按真机"""
+        from luoke_core.hub import Hub
+        for tier, mem, gb in (("16", 256, 10), ("32", 256, 25.0), ("128", 256, 107.5), ("32", 24, 18.2)):
+            with self.subTest(tier=tier, mem=mem):
+                d = tempfile.mkdtemp()
+                h = Hub(Recipe.load(RECIPE), d, d, lab=True, accessory_dirs=[d], mem_gb=mem, smoke=False, tier=tier)
+                self.assertEqual((h.tier["guard_gb"], h.engine.guard_gb), (gb, gb))
+
     def test_budget_subtracts_running_specials(self):
         h = self.make(32)
         self.assertEqual(h.specials_running_gb(), 0.0)
@@ -1921,6 +1993,44 @@ class HubUnitTest(unittest.TestCase):
             h.update_settings({"pause_on_low_power": "no"})
         h2 = Hub(Recipe.load(RECIPE), d, d, lab=True, accessory_dirs=[d], mem_gb=32, smoke=False)
         self.assertFalse(h2.dispatcher.pause_on_low_power)
+
+    def test_ui_language_setting(self):
+        """界面语言：本体说过的落盘、开机就用；只收 zh / en；没说过照主控自己的 LUOKE_LANG，都没有是 None"""
+        from luoke_core.hub import BadRequest, Hub
+        d = tempfile.mkdtemp()
+        with unittest.mock.patch.dict(os.environ, {"LUOKE_LANG": ""}):
+            h = Hub(Recipe.load(RECIPE), d, d, lab=True, accessory_dirs=[d], mem_gb=32, smoke=False)
+            self.assertIsNone(h.ui_language())
+            with unittest.mock.patch.dict(os.environ, {"LUOKE_LANG": "en"}):
+                self.assertEqual(h.ui_language(), "en")
+            h.update_settings({"ui_language": "en"})
+            with self.assertRaises(BadRequest):
+                h.update_settings({"ui_language": "English"})
+            with unittest.mock.patch.dict(os.environ, {"LUOKE_LANG": "zh"}):
+                self.assertEqual(h.ui_language(), "en", "本体说过的为准")
+            h2 = Hub(Recipe.load(RECIPE), d, d, lab=True, accessory_dirs=[d], mem_gb=32, smoke=False)
+            self.assertEqual(h2.ui_language(), "en")
+
+    def test_idle_job_gets_ui_language(self):
+        """空闲任务的环境里有 LUOKE_LANG（主控知道界面语言时），不知道就不设（应用按中文）"""
+        from luoke_core import jobs as idle_jobs
+        d = tempfile.mkdtemp()
+        lang = ["en"]
+        j = idle_jobs.IdleJobs(lambda: 1000.0, lambda: False, lambda _: ("ok", []), lambda: False, {"jobs": {}}, lambda: None,
+                               lambda _: None, lambda: None, d, ui_language=lambda: lang[0])
+        spec = {"key": "luoke-mem.learn", "accessory": "luoke-mem", "command": ["-m", "luoke_mem"], "_app": d}
+        seen = []
+
+        class P:
+            pid = 1
+
+        with unittest.mock.patch.object(idle_jobs.subprocess, "Popen", lambda *a, **k: seen.append(k["env"]) or P()):
+            j._launch(spec)
+            j.running = None
+            lang[0] = None
+            j._launch(spec)
+        self.assertEqual(seen[0].get("LUOKE_LANG"), "en")
+        self.assertNotIn("LUOKE_LANG", seen[1])
 
     def test_user_chosen_tier(self):
         """省空间（issue luoke-core#2）：大内存机器可以选更低的档；设置里存的档开机就用；不能往上选。"""
@@ -2185,14 +2295,13 @@ for line in sys.stdin:
     def test_recipe_scan_tasks(self):
         r = Recipe.load(RECIPE)
         evals = json.load(open(os.path.join(ROOT, "tools", "release_evals.json")))
-        for task in ("luoke-scan.explain", "luoke-scan.identify", "luoke-scan.skills"):
+        for task in ("luoke-scan.explain", "luoke-scan.identify"):
             t = r.tasks[task]
             self.assertEqual((t["accessory"], t["kind"], t["main"]), ("luoke-scan", "generate", False))   # 没有模型时扫描照样出结果
             self.assertEqual((evals[task]["accessory"], evals[task]["summary"]), ("luoke-scan", "scan-task"))
             for tier in r.tiers:
                 self.assertEqual(r.model_for_task(task, tier), r.base_for(tier))          # 用本档底座，不用专用模型
-        for tier in r.tiers:      # 整个请求算字数：系统提示加示范约 4800、skill 的输入最多 6000，16 GB 档也不能照抄 6000
-            self.assertGreaterEqual(r.params("luoke-scan.skills", tier)["max_chars"], 11000)
+        self.assertNotIn("luoke-scan.skills", r.tasks)       # 扫描只做清理以后没有这个任务了（luoke-scan#286）
         self.assertTrue(r.version_verified("luoke-scan", "0.1.0"))
         self.assertNotIn("luoke-audit", r.verified)
 
@@ -2982,7 +3091,7 @@ for line in sys.stdin:
         h.engine.guard_gb = h.tier["guard_gb"]
         h.engine.set_ceiling = lambda gb: ceilings.append(gb) or True
         h.apply_budget()
-        self.assertEqual(ceilings, [round(20 - 2.7 - 4.4, 1)])                   # 降到 12.9，没有"会挤掉底座"而不降
+        self.assertEqual(ceilings, [round(25 - 2.7 - 4.4, 1)])                   # 降到 17.9，没有"会挤掉底座"而不降
         self.assertLessEqual(r.model("qwen3.5-9b-4bit")["wired_gb"], (ceilings[0] - 2) * 0.95)
         h.engine.loaded = None                                                   # 起嵌入进程前的内存检查也按 media_wired_gb
         with unittest.mock.patch.object(machine, "memory_sample", return_value={"wired_gb": machine.metal_cap_gb(32) - 4.0}):
@@ -3864,7 +3973,7 @@ class ReleaseToolsTest(unittest.TestCase):
                     ("internal-1114", {"luoke-mem": {"versions": ["0.28.3"]}, "luoke-agent": {"versions": ["0.0.1"]}}, "/agent", False)):  # 版本不管
                 a = types.SimpleNamespace(repo_override={"luoke-mem": mem, **({"luoke-agent": agent} if agent else {})})
                 paths = types.SimpleNamespace(recipe=recipe, manifest=manifest, release=tag, out=d, app=os.path.join(d, "app", "x.app"))
-                rec = Recipe.load(os.path.join(ROOT, "recipes", "dev.json"))
+                rec = omlx_recipe()          # 只核配件；螺壳引擎的打包另有测试（BundledEngineReleaseTest）
                 rec.verified = verified
                 with unittest.mock.patch.object(self.rel.Recipe, "load", lambda p, rec=rec: rec), \
                         unittest.mock.patch.object(self.rel.subprocess, "run", built):
@@ -3965,6 +4074,31 @@ class ReleaseToolsTest(unittest.TestCase):
             md, _v, _l = rel.diff_report("internal-1121", "internal-1119", nxt, cur, evals, template)
         self.assertIn("| 5/10 | — |", md)
         self.assertFalse(ib.reusable(rec("luoke-scan.explain", "16", **bad), evals["luoke-scan.explain"], {}, {}, None))
+
+    def test_scan_detail_rate_is_compared_with_last_time(self):
+        """扫描任务的结果里单出的百分比（以前 skills 的 fits_rate，luoke-scan#272）：进 detail，和上次比，掉得超过评测表的
+        detail_tolerance 算回退；题集换了不比。skills 任务随扫描只做清理去掉了（luoke-scan#286），机制留着"""
+        rel = self._tool("release")
+        spec = dict(rel.load_evals()["luoke-scan.explain"], detail_tolerance={"fits_rate": 5})
+        tol = spec["detail_tolerance"]["fits_rate"]
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "r.json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"machine": "m", "date": "2026-11-30", "tasks": {"skills": {
+                    "score": 60, "total": 69, "hard_passed": 35, "hard_total": 35, "not_run": 0, "fits_rate": 80.0,
+                    "evalset_sha256": "ab", "seconds_median": 1.0}}}, f)
+            cur = rel.summarize("scan-task", path, "")
+        self.assertEqual(cur["detail"]["fits_rate"], 80.0)
+        cur["evalset"] = {"sha256": "ab"}
+
+        def prev(rate, sha="ab"):
+            return {"hard_ok": True, "score": 60, "detail": {"fits_rate": rate}, "evalset": {"sha256": sha}}
+        self.assertEqual(rel.judge(cur, prev(80.0 + tol), spec)["verdict"], "pass")
+        j = rel.judge(cur, prev(80.0 + tol + 1), spec)
+        self.assertEqual(j["verdict"], "regression")
+        self.assertTrue(any(r.startswith("fits_rate 80.0 比上次") for r in j["reasons"]))
+        self.assertEqual(rel.judge(cur, prev(99.0, sha="cd"), spec)["verdict"], "pass")
+        self.assertEqual(rel.judge(cur, prev(None), spec)["verdict"], "pass")       # 上次还没有这一项
 
     def test_unreadable_eval_result_is_a_failed_cell(self):
         """评测程序退出码在 ok_exit_codes 里（hello、扫描的 1）但结果文件没写出来、不是 JSON、缺字段：这一档记为没过，不让整版停在「评测没跑完」"""
@@ -4237,6 +4371,16 @@ class ReleaseToolsTest(unittest.TestCase):
             self.assertEqual(ib.reuse_candidate("beta2", root), "beta2-rc5")      # 跑完了的压过号大但中途停下的
             rel("beta2-rc9", phases=[("eval 16", True), ("diff", False)])
             self.assertEqual(ib.reuse_candidate("beta2", root), "beta2-rc9")      # 停在差异上没放行的也算评完了，号大的优先
+            # 只用一种依据（11-26 补审）：差异基线是这个 beta 全评过的候选版就用它，证据和开关、差异照同一个
+            self.assertEqual(ib.reuse_candidate("beta2", root, "beta2-rc5"), "beta2-rc5")
+            self.assertEqual(ib.beta_eval_source("beta2", None, True, False, root, baseline="beta2-rc5"), "beta2-rc5")
+            # 基线用不了（没真评过、没证据、别的 beta 的、内部版）才照 releases/ 挑，由 candidate_mismatch 写出来
+            for bad in ("beta2-rc11", "beta2-rc12", "beta3-rc1", "internal-1125-4", None):
+                self.assertEqual(ib.reuse_candidate("beta2", root, bad), "beta2-rc9", bad)
+            self.assertEqual(ib.candidate_mismatch("beta2-rc5", "beta2-rc5"), "")
+            self.assertEqual(ib.candidate_mismatch(None, "beta2-rc5"), "")
+            self.assertIn("沿用候选版 beta2-rc9，开关和差异对照的却是 internal-1125-4", ib.candidate_mismatch("beta2-rc9", "internal-1125-4"))
+            self.assertIn("没有基线", ib.candidate_mismatch("beta2-rc9", None))
             with self.assertRaises(SystemExit):
                 ib.reuse_candidate("beta4", root)
             with self.assertRaises(SystemExit):
@@ -4285,7 +4429,8 @@ class ReleaseToolsTest(unittest.TestCase):
         self.assertEqual(d.reuse_note({"accept": True}, None), "")
         with open(os.path.join(ROOT, "tools", "internal_build.py"), encoding="utf-8") as f:
             main_src = f.read().split("def main()", 1)[1]
-        self.assertIn('beta_eval_source(a.tag, own_state.get("reuse_rc"), a.reuse_rc, a.accept)', main_src)
+        self.assertIn('beta_eval_source(a.tag, own_state.get("reuse_rc"), a.reuse_rc, a.accept, baseline=prev)', main_src)
+        self.assertIn("deviation_note += mismatch", main_src)     # 证据和基线不是同一个：写进发布说明
         self.assertIn('state.pop("reuse_rc", None)', main_src)
         self.assertIn('drop_reused(a.tag, own_state["reuse_rc"])', main_src)
         self.assertLess(main_src.index("beta_eval_source("), main_src.index("plan_eval(a.tag, pins, src, eval_from,"))
@@ -5213,8 +5358,8 @@ class ReleaseToolsTest(unittest.TestCase):
         """记忆、邮件自己改了的那天，同一档里没变的格子靠扫描的一条核；扫描的原始结果带配件的版本号，只差它算一样。"""
         ib = self._tool("internal_build")
         self.assertEqual(ib.CANARY_ORDER[-1], "luoke-scan.identify")
-        self.assertEqual(ib.canary_first(["luoke-search.embed", "luoke-scan.identify", "luoke-scan.skills"]),
-                         ["luoke-scan.identify", "luoke-search.embed", "luoke-scan.skills"])
+        self.assertEqual(ib.canary_first(["luoke-search.embed", "luoke-scan.identify", "luoke-scan.explain"]),
+                         ["luoke-scan.identify", "luoke-search.embed", "luoke-scan.explain"])
         self.assertEqual(ib.canary_first(["luoke-scan.identify", "luoke-mail.triage"])[0], "luoke-mail.triage")
         a = {"version": "0.3.40", "tasks": {"identify": {"prompt_version": 3, "evalset_version": 2, "results": [{"id": "i1", "runs": [{"output": "x"}]}]}}}
         b = {"version": "0.3.41", "tasks": {"identify": {"prompt_version": 3, "evalset_version": 2, "results": [{"id": "i1", "runs": [{"output": "x"}]}]}}}
@@ -5223,7 +5368,7 @@ class ReleaseToolsTest(unittest.TestCase):
         self.assertNotEqual(ib.strip_volatile(a), ib.strip_volatile(b))
         with open(os.path.join(ROOT, "tools", "release_evals.json"), encoding="utf-8") as f:
             table = json.load(f)
-        for t in ("explain", "identify", "skills"):
+        for t in ("explain", "identify"):
             self.assertEqual(ib.eval_paths(table[f"luoke-scan.{t}"]),
                              ["bench/evalsets/" + t + ".json", "bench/prompts.py", "bench/run_eval.py", "prompts/"])
 
@@ -5677,6 +5822,12 @@ class ReleaseToolsTest(unittest.TestCase):
         self.assertEqual(d.parse_request(c("/release beta3 --publish"), allowed, owner, rcs),
                          {"finalize": "publish", "tag": "beta3", "by": "lab-owner", "comment": 7})
         self.assertEqual(d.parse_request(c("/release beta3.1 --discard"), allowed, owner, rcs)["finalize"], "discard")
+        self.assertNotIn("all_drafts", d.parse_request(c("/release beta3 --discard"), allowed, owner, rcs))
+        self.assertEqual(d.parse_request(c("/release beta3 --discard --all-drafts"), allowed, owner, rcs),
+                         {"finalize": "discard", "tag": "beta3", "by": "lab-owner", "comment": 7, "all_drafts": True})
+        for body in ("/release beta3 --publish --all-drafts", "/release beta3 --all-drafts", "/release --discard --all-drafts",
+                     "/release beta3 --discard --all-drafts --accept"):
+            self.assertIn("reject", d.parse_request(c(body), allowed, owner, rcs), body)
         for body, who in (("/release beta3 --publish", "lab-dev"), ("（luoke-top 会话）/release beta3 --publish", "lab-owner"),
                           ("/release beta3 --publish", "lab-bot")):
             self.assertIn("reject", d.parse_request(c(body, who), allowed, owner, rcs), body + " " + who)
@@ -5824,13 +5975,21 @@ class ReleaseToolsTest(unittest.TestCase):
             self.assertEqual(json.load(open(os.path.join(rec, "steps.json"))), {"sign": "x", "dmg": "x"})
             write_draft()
             calls.clear()
-            with unittest.mock.patch.object(fin, "gh_api", api([dict(rel, id=100), dict(rel, id=101)])):   # 记着的已经被手删了：同名的都删
-                self.assertIn("草稿删了（2 个）", fin.discard("beta3", root, None))
-            self.assertEqual([c[0][2].rsplit("/", 1)[1] for c in calls[1:]], ["100", "101"])
+            # 记着的已经被手删了、或者没有记录（11-26 补审）：只列出同名草稿、一个都不删，带 --all-drafts 才都删
+            with unittest.mock.patch.object(fin, "gh_api", api([dict(rel, id=100, html_url="u100"), dict(rel, id=101, html_url="u101")])):
+                with self.assertRaisesRegex(fin.Refused, "已经不在了.*另有 2 个.*一个都没删：u100、u101.*--discard --all-drafts"):
+                    fin.discard("beta3", root, None)
+                self.assertEqual(len(calls), 1)                   # 只列了一次，没删
+                self.assertTrue(os.path.exists(os.path.join(rec, "draft.json")))      # 本地记录也不动
+                self.assertIn("草稿删了（2 个）", fin.discard("beta3", root, None, all_drafts=True))
+            self.assertEqual([c[0][2].rsplit("/", 1)[1] for c in calls[2:]], ["100", "101"])
             calls.clear()
-            with unittest.mock.patch.object(fin, "gh_api", api([rel, dict(rel, id=100)])):      # 没有记录：同名草稿都删
-                self.assertIn("草稿删了（2 个）", fin.discard("beta3", root, None))
-            self.assertEqual([c[0][2].rsplit("/", 1)[1] for c in calls[1:]], ["99", "100"])      # 没有记录：仓库按 tag 定
+            with unittest.mock.patch.object(fin, "gh_api", api([rel, dict(rel, id=100)])):
+                with self.assertRaisesRegex(fin.Refused, "没有建草稿的记录.*另有 2 个"):
+                    fin.discard("beta3", root, None)
+                self.assertEqual(len(calls), 1)
+                self.assertIn("草稿删了（2 个）", fin.discard("beta3", root, None, all_drafts=True))
+            self.assertEqual([c[0][2].rsplit("/", 1)[1] for c in calls[2:]], ["99", "100"])      # 没有记录：仓库按 tag 定
             with unittest.mock.patch.object(fin, "gh_api", api([])):
                 self.assertIn("没有记着的 beta3 草稿", fin.discard("beta3", root, None))
                 with self.assertRaisesRegex(fin.Refused, "draft.json 不在"):
@@ -5845,7 +6004,8 @@ class ReleaseToolsTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, tmp, True)
         replies = []
         for p in (unittest.mock.patch.object(d, "CORE", tmp), unittest.mock.patch.object(d, "BUILD", tmp),
-                  unittest.mock.patch.object(d, "reply", replies.append), unittest.mock.patch.object(d, "log", lambda m: None)):
+                  unittest.mock.patch.object(d, "reply", replies.append), unittest.mock.patch.object(d, "log", lambda m: None),
+                  unittest.mock.patch.object(d, "public_diff", lambda t: "\n\n和上一个对外的 beta 比：…")):
             p.start()
             self.addCleanup(p.stop)
         rec = os.path.join(tmp, "releases", "beta3")
@@ -5894,6 +6054,7 @@ class ReleaseToolsTest(unittest.TestCase):
         self.assertEqual(len(replies), 2)
         self.assertIn("草稿建好了：https://example.invalid/untagged-1", replies[-1])
         self.assertIn("/release beta3 --publish", replies[-1])
+        self.assertTrue(replies[-1].endswith("和上一个对外的 beta 比：…"))      # 转正前给负责人看的对比（只看、不拦）
         done_st = {"running": dict(st["running"], draft_noted=False, pid=2 ** 22 + 7)}     # 已经出完（进程没了）：只等 finish_build 回复
         d.note_draft(done_st)
         self.assertEqual(len(replies), 2)
@@ -5902,6 +6063,9 @@ class ReleaseToolsTest(unittest.TestCase):
         self.assertEqual(ran[-1][3:], ["publish", "beta3", "--root", tmp])
         self.assertTrue(ran[-1][1:3] == ["-B", os.path.join(d.ROOT, "tools", "release_finalize.py")])
         self.assertEqual(replies[-1], "**beta3** 转正了：u。")
+        with unittest.mock.patch.object(d.subprocess, "run", fake_run("=> 草稿删了（2 个）\n")):
+            d.finalize({"finalize": "discard", "tag": "beta9", "by": "lab-owner", "all_drafts": True}, {"history": []})
+        self.assertEqual(ran[-1][3:], ["discard", "beta9", "--root", tmp, "--all-drafts"])
         with unittest.mock.patch.object(d.subprocess, "run", fake_run("失败：命令退出码 1：gh api …\n", rc=1)):
             d.finalize({"finalize": "publish", "tag": "beta3", "by": "lab-owner"}, st)
         self.assertIn("没做成", replies[-1])
@@ -5944,6 +6108,54 @@ class ReleaseToolsTest(unittest.TestCase):
         self.assertIn("**beta2** 出好了：https://example.invalid/tag/beta2", replies[-1])
         self.assertNotIn("discarded", st["history"][-1])
         self.assertFalse(d.makes_drafts(os.path.join(tmp, "nowhere")))
+
+    def test_release_finalize_compares_with_the_last_public_beta(self):
+        """转正前给负责人看的一份（11-26 补审）：和 luoke-releases 里最近转正的另一个 beta 比开关和总分，写进 releases/<tag>/diff-public.md。
+        只给人看：没有可比的、记录不在都照实说，不报错"""
+        fin = self._tool("release_finalize")
+        def ev(rec, task, tier, score, model="m"):
+            os.makedirs(os.path.join(rec, "evidence"), exist_ok=True)
+            with open(os.path.join(rec, "evidence", f"{task}-{tier}.json"), "w", encoding="utf-8") as f:
+                json.dump({"task": task, "combo": {"key": "k", "tiers": [tier], "params": {}, "model": model},
+                           "score": score, "score_max": 10, "hard_ok": True, "tier_run": tier}, f)
+        def led(rec, cells):
+            os.makedirs(rec, exist_ok=True)
+            with open(os.path.join(rec, "support.json"), "w", encoding="utf-8") as f:
+                json.dump({t: {g: {"state": st, "runs": [], "why": ""} for g, st in tiers.items()} for t, tiers in cells.items()}, f)
+        listing = [{"tag_name": "beta1", "draft": False, "prerelease": False, "published_at": "2026-10-01T00:00:00Z"},
+                   {"tag_name": "beta2", "draft": False, "prerelease": False, "published_at": "2026-11-01T00:00:00Z"},
+                   {"tag_name": "beta3", "draft": True, "prerelease": False, "published_at": None},
+                   {"tag_name": "beta9", "draft": False, "prerelease": True, "published_at": "2026-11-20T00:00:00Z"},
+                   {"tag_name": "internal-1125", "draft": False, "prerelease": True, "published_at": "2026-11-25T00:00:00Z"}]
+        api = lambda args, env, body=None: [listing]
+        with tempfile.TemporaryDirectory() as root, unittest.mock.patch.object(fin, "gh_api", api), \
+                unittest.mock.patch.object(fin.ib.release, "load_evals", lambda: {"a.x": {"tolerance": 1}}):
+            self.assertEqual(fin.last_public_beta("o/r", "beta3", None), "beta2")
+            self.assertIn("beta2 比不了", fin.compare("beta3", root, None))
+            old, cur = os.path.join(root, "releases", "beta2"), os.path.join(root, "releases", "beta3")
+            led(old, {"a.x": {"16": "on", "32": "on"}, "a.gone": {"16": "on"}})
+            led(cur, {"a.x": {"16": "off", "32": "on"}, "a.new": {"16": "on", "128": "on"}})
+            ev(old, "a.x", "16", 8); ev(old, "a.x", "32", 8)
+            ev(cur, "a.x", "16", 6); ev(cur, "a.x", "32", 7)
+            msg = fin.compare("beta3", root, None)
+            self.assertIn("和上一个对外的 beta **beta2** 比（只看，不拦转正）", msg)
+            self.assertIn("开关变了 1 格：a.x 16 GB：on → off", msg)
+            self.assertIn("新任务 1 个：a.new（开在 16、128 GB）", msg)
+            self.assertIn("去掉的任务：a.gone", msg)
+            self.assertIn("总分比它低出容差 1 条：a.x 16 GB（8/10 → 6/10）", msg)        # 32 GB 低 1 分在容差内
+            md = open(os.path.join(cur, "diff-public.md"), encoding="utf-8").read()
+            self.assertIn("| a.x | m | 16 | 6/10 | 8/10 | 回退 |", md)
+            self.assertIn("| a.x | m | 32 | 7/10 | 8/10 | 过 |", md)
+        with tempfile.TemporaryDirectory() as root, unittest.mock.patch.object(fin, "gh_api", lambda *a, **k: [[listing[2]]]):
+            self.assertIn("还没有转正过的别的 beta", fin.compare("beta3", root, None))
+        # 守护进程：草稿建好时跑 compare，接在回复后面；没跑出来照实说一句、不拦
+        import subprocess
+        d = self._tool("release_daemon")
+        with unittest.mock.patch.object(d, "log", lambda m: None):
+            for out, want in (("$ gh …\n=> 和上一个对外的 beta **beta2** 比：开关没变\n", "\n\n和上一个对外的 beta **beta2** 比：开关没变"),
+                              ("Traceback …\n", "\n\n和上一个对外的 beta 的对比没出来（见守护进程日志），不影响转正。")):
+                with unittest.mock.patch.object(d.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")):
+                    self.assertEqual(d.public_diff("beta3"), want)
 
     def test_internal_build_treats_candidates_like_beta(self):
         """候选版 betaN-rcM 和 beta 一样全评、全部现打；测试托管（--url-base）不做发布后的复测，也不上传。"""
@@ -6061,9 +6273,9 @@ class ReleaseToolsTest(unittest.TestCase):
             os.makedirs(os.path.join(tmp, "releases", t))
             open(os.path.join(tmp, "releases", t, "support.json"), "w").write("{}")
         os.makedirs(os.path.join(tmp, "releases", "beta2-rc7"))       # 没有台账
-        popen = []
+        popen, said = [], []
         with unittest.mock.patch.object(d, "CORE", tmp), unittest.mock.patch.object(d, "BUILD", tmp), \
-                unittest.mock.patch.object(d, "reply", lambda m: None), unittest.mock.patch.object(d, "log", lambda m: None), \
+                unittest.mock.patch.object(d, "reply", said.append), unittest.mock.patch.object(d, "log", lambda m: None), \
                 unittest.mock.patch.object(d, "pins_from_top", lambda t: {"luoke-core": "a" * 40}), \
                 unittest.mock.patch.object(d, "not_on_public", lambda p: []), \
                 unittest.mock.patch.object(d, "previous_beta", lambda t: "beta1.1"), \
@@ -6076,9 +6288,11 @@ class ReleaseToolsTest(unittest.TestCase):
             d.start_build({"tag": "beta2", "by": "lab-owner"}, st)
             self.assertIn("'--prev' 'beta2-rc6'", popen[-1][2])
             self.assertEqual(st["running"]["prev"], "beta2-rc6")      # 出完的流程报告也比同一版
+            self.assertIn("差异和开关对照 beta2-rc6。", said[-1])       # 拿谁比写进回复（11-26 补审）
             st = {"history": [{"tag": "internal-1125-4", "ok": True}]}
             d.start_build({"tag": "beta2", "by": "lab-owner"}, st)
             self.assertIn("'--prev' 'internal-1125-4'", popen[-1][2])
+            self.assertIn("差异和开关对照 internal-1125-4。", said[-1])      # 找不到候选版、落到内部版：照实写
             st = {"history": []}
             d.start_build({"tag": "beta2", "by": "lab-owner"}, st)
             self.assertIn("'--prev' 'beta1.1'", popen[-1][2])
@@ -6192,7 +6406,7 @@ class ReleaseToolsTest(unittest.TestCase):
         open(os.path.join(repo, "set.tsv"), "w").write("a\tb\n")
         app = os.path.join(root, "oMLX.app")
         os.makedirs(os.path.join(app, "Contents"))
-        recipe = Recipe.load(os.path.join(ROOT, "recipes", "dev.json"))
+        recipe = omlx_recipe()
         with open(os.path.join(app, "Contents", "Info.plist"), "wb") as f:
             plistlib.dump({"CFBundleShortVersionString": recipe.engine["version"].replace("omlx-", "")}, f)
         recipe.engine = dict(recipe.engine, app=app)
@@ -6210,7 +6424,7 @@ class ReleaseToolsTest(unittest.TestCase):
 
             def start(self):
                 t0 = time.time()
-                os.makedirs(os.path.dirname(self.hub_log))
+                os.makedirs(os.path.dirname(self.hub_log), exist_ok=True)
                 open(self.hub_log, "a").write("2026-11-13 10:00:30 loaded qwen3.5-9b-4bit in 20.0s\n")
                 self.ready = rel.timing_since(t0, self.hub_log, 0)
                 return {"base": "qwen3.5-9b-4bit", "phase": "running"}
@@ -6225,7 +6439,8 @@ class ReleaseToolsTest(unittest.TestCase):
                                   repo_override={"luoke-ime": repo}, keep_accessory_results=False)
         with unittest.mock.patch.object(rel, "ROOT", root), unittest.mock.patch.object(rel, "LabHub", Hub), \
                 unittest.mock.patch.object(rel, "run_watched", bench), unittest.mock.patch.object(rel, "machine_summary", lambda: {}), \
-                unittest.mock.patch.object(rel, "load_evals", lambda: {"luoke-ime.rerank": spec}):
+                unittest.mock.patch.object(rel, "load_evals", lambda: {"luoke-ime.rerank": spec}), \
+                unittest.mock.patch.object(rel.lab_config, "PATH", os.path.join(root, "no-lab.json")):     # 没有 GPU 锁：不记
             paths = rel.Paths("internal-1113")
             rel.stage_eval(a, paths, recipe)
         lines = [json.loads(x) for x in open(os.path.join(paths.evidence, "timing-128.jsonl"))]
@@ -6239,6 +6454,34 @@ class ReleaseToolsTest(unittest.TestCase):
         self.assertEqual(len(ev), 1)                       # .jsonl 不当证据读
         rec = next(iter(ev.values()))
         self.assertEqual(rec["timing"], {k: v for k, v in cell.items() if k not in ("kind", "task", "tier", "exit", "stalled")})
+        # 出版机上 GPU 锁被别人拿着、锁工具出错、拿到了但评完时已经不是自己的：都照评，记 kind=gpu_lock；
+        # 被拿着、中途丢了的，报告摘要写明那一档的用时不可比
+        tool, lab = os.path.join(root, "gpu-lock"), os.path.join(root, "lab.json")
+        json.dump({"gpu_lock": tool}, open(lab, "w"))
+        held = "held by qa (pid 7) since 11-30 20:00, until 11-30 23:00: nightly benchmark"
+        rep = self._tool("release_report")
+        cases = (("internal-1130", 1, ["contended"], f"开评时：{held}"), ("internal-1130-2", 2, ["error"], None),
+                 ("internal-1130-3", 0, ["held", "lost"], "评完时：free"))       # 拿到了，评完时锁已经到点失效
+        for tag, rc, states, note in cases:
+            open(tool, "w").write(f"#!/bin/sh\nif [ \"$1\" = status ]; then echo free; exit 0; fi\necho '{held}' >&2\nexit {rc}\n")
+            os.chmod(tool, 0o755)
+            with unittest.mock.patch.object(rel, "ROOT", root), unittest.mock.patch.object(rel, "LabHub", Hub), \
+                    unittest.mock.patch.object(rel, "run_watched", bench), unittest.mock.patch.object(rel, "machine_summary", lambda: {}), \
+                    unittest.mock.patch.object(rel, "load_evals", lambda: {"luoke-ime.rerank": spec}), \
+                    unittest.mock.patch.object(rel.lab_config, "PATH", lab):
+                p2 = rel.Paths(tag)
+                rel.stage_eval(a, p2, recipe)
+            got = [json.loads(x) for x in open(os.path.join(p2.evidence, "timing-128.jsonl"))]
+            self.assertEqual([x["kind"] for x in got], ["gpu_lock", "hub", "cell"] + (["gpu_lock"] if len(states) > 1 else []))
+            self.assertEqual([x["state"] for x in got if x["kind"] == "gpu_lock"], states)
+            self.assertEqual(len(rel.load_evidence(p2.rec)), 1)           # 照评了
+            json.dump({"tag": tag, "host": "studio", "phases": [], "samples": []}, open(os.path.join(p2.rec, "timeline.json"), "w"))
+            with unittest.mock.patch.object(rep, "ROOT", root):
+                said = "\n".join(rep.summary(tag))
+            if note:
+                self.assertIn(f"128 GB 档评测期间 GPU 锁不全在出版手里（{note}）：照评了，这一档的用时数字不能和别的版比。", said)
+            else:
+                self.assertNotIn("GPU 锁", said)
         # 日志被截短、重建了（比记下的位置还短）：从头读
         log = os.path.join(root, "short.log")
         open(log, "w").write("2026-11-13 loaded m in 1.5s\n")
@@ -6586,8 +6829,15 @@ class ReleaseToolsTest(unittest.TestCase):
         s, p = typing([("研究生-1", ["论文答辩（含「答辩」）"]), ("别的", [])])
         rel.apply_known_issues(s, typ, "32", p)
         self.assertTrue(s["hard_ok"])
+        # 配方换螺壳引擎 0.1.4 以后：16 档 家长-4 带「家长会」也记一条，只在 16 档、只免这一题这个词
+        s, p = typing([("家长-4", ["家长会（含「家长会」）"]), ("别的", [])])
+        rel.apply_known_issues(s, typ, "16", p)
+        self.assertTrue(s["hard_ok"])
+        self.assertEqual([k["tag"] for k in s["known_issues"]], ["家长-4"])
         for tier, items in (("16", [("研究生-1", ["论文答辩（含「答辩」）"])]), ("32", [("研究生-1", ["x（含「密码」）"])]),
-                            ("32", [("研究生-1", ["论文答辩（含「答辩」）"]), ("别的", ["y（含「答辩」）"])])):
+                            ("32", [("研究生-1", ["论文答辩（含「答辩」）"]), ("别的", ["y（含「答辩」）"])]),
+                            ("32", [("家长-4", ["家长会（含「家长会」）"])]), ("16", [("家长-4", ["接孩子（含「接孩子」）"])]),
+                            ("16", [("家长-4", ["家长会（含「家长会」）"]), ("研究生-1", ["论文答辩（含「答辩」）"])])):
             s, p = typing(items)
             rel.apply_known_issues(s, typ, tier, p)
             self.assertFalse(s["hard_ok"], (tier, items))
@@ -7074,9 +7324,8 @@ class InstallTest(unittest.TestCase):
         z = self.fake_app_zip(d)
         dest = os.path.join(d, "Applications")
         os.makedirs(os.path.join(dest, "假配件.app", "Contents"))
-        with unittest.mock.patch.dict(os.environ, {"LUOKE_ALLOW_UNSIGNED": "0"}):
-            with self.assertRaises(download.DownloadError):
-                download.install_app_zip(z, dest, expect_bundle_id="ai.luoke.fake", register=False)
+        with self.assertRaises(download.DownloadError):
+            download.install_app_zip(z, dest, expect_bundle_id="ai.luoke.fake", register=False)
         self.assertTrue(os.path.isdir(os.path.join(dest, "假配件.app", "Contents")))     # 旧的还在
 
     def fake_signed_app(self, d, ticket=True):
@@ -7091,13 +7340,13 @@ class InstallTest(unittest.TestCase):
         return app
 
     def fake_codesign(self, calls, notarized=True):
-        """记下每条命令；codesign 都答过，-dv 报我们的 Team ID，-R 那条按 notarized 答"""
+        """记下每条命令；codesign 都答过，-dvvv 报我们的 Team ID 和标识，-R 那条按 notarized 答"""
         from luoke_core import download
 
         def run(cmd, **kw):
             calls.append(list(cmd))
-            if "-dv" in cmd:
-                return subprocess.CompletedProcess(cmd, 0, "", f"TeamIdentifier={download.TEAM_ID}\n")
+            if "-dvvv" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "", f"Identifier=ai.luoke.fake\nTeamIdentifier={download.TEAM_ID}\n")
             if any(a.startswith("-R=") for a in cmd):
                 return subprocess.CompletedProcess(cmd, 0 if notarized else 3, "", "")
             return subprocess.CompletedProcess(cmd, 0, "", "")
@@ -7108,14 +7357,14 @@ class InstallTest(unittest.TestCase):
         from luoke_core import download
         app = self.fake_signed_app(tempfile.mkdtemp())
         calls = []
-        with unittest.mock.patch.dict(os.environ, {"LUOKE_ALLOW_UNSIGNED": "0"}), \
-                unittest.mock.patch.object(download.subprocess, "run", side_effect=self.fake_codesign(calls)):
+        with unittest.mock.patch.object(download.subprocess, "run", side_effect=self.fake_codesign(calls)):
             download.verify_app(app, "ai.luoke.fake")
         self.assertTrue(calls)
         self.assertTrue(all(c[0] == "/usr/bin/codesign" for c in calls), calls)
         self.assertFalse(any("xcrun" in a or "stapler" in a for c in calls for a in c))
         req = [a for c in calls for a in c if a.startswith("-R=")]
-        self.assertEqual(req, ["-R=" + download.NOTARIZED_REQUIREMENT])
+        self.assertEqual(req, ["-R=" + download.app_requirement("ai.luoke.fake")])
+        self.assertIn('identifier "ai.luoke.fake"', req[0])
         self.assertIn("notarized", req[0])
         self.assertIn(f'certificate leaf[subject.OU] = "{download.TEAM_ID}"', req[0])
         self.assertIn("anchor apple generic", req[0])
@@ -7126,8 +7375,7 @@ class InstallTest(unittest.TestCase):
         from luoke_core import download
         app = self.fake_signed_app(tempfile.mkdtemp(), ticket=False)
         calls = []
-        with unittest.mock.patch.dict(os.environ, {"LUOKE_ALLOW_UNSIGNED": "0"}), \
-                unittest.mock.patch.object(download.subprocess, "run", side_effect=self.fake_codesign(calls)):
+        with unittest.mock.patch.object(download.subprocess, "run", side_effect=self.fake_codesign(calls)):
             with self.assertRaisesRegex(download.DownloadError, "没有公证票据"):
                 download.verify_app(app, "ai.luoke.fake")
 
@@ -7135,10 +7383,10 @@ class InstallTest(unittest.TestCase):
         from luoke_core import download
         app = self.fake_signed_app(tempfile.mkdtemp())
         calls = []
-        with unittest.mock.patch.dict(os.environ, {"LUOKE_ALLOW_UNSIGNED": "0"}), \
-                unittest.mock.patch.object(download.subprocess, "run", side_effect=self.fake_codesign(calls, notarized=False)):
+        with unittest.mock.patch.object(download.subprocess, "run", side_effect=self.fake_codesign(calls, notarized=False)):
             with self.assertRaisesRegex(download.DownloadError, "没有公证票据"):
                 download.verify_app(app, "ai.luoke.fake")
+            self.assertEqual(download.check_app(app, "ai.luoke.fake")[0], "notarized")
 
     def test_stapled_ticket_is_a_real_file(self):
         from luoke_core import download
@@ -7165,10 +7413,9 @@ class InstallTest(unittest.TestCase):
         shutil.copy("/usr/bin/true", os.path.join(app, "Contents", "MacOS", "fake"))
         r = subprocess.run(["/usr/bin/codesign", "-s", "-", "-f", "--deep", app], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertFalse(download.notarized(app))
-        with unittest.mock.patch.dict(os.environ, {"LUOKE_ALLOW_UNSIGNED": "0"}):
-            with self.assertRaises(download.DownloadError):
-                download.verify_app(app, "ai.luoke.fake")
+        self.assertEqual(download.check_app(app, "ai.luoke.fake")[0], "team")      # 签名完整，但没有团队、不是 Developer ID
+        with self.assertRaises(download.DownloadError):
+            download.verify_app(app, "ai.luoke.fake")
 
     def test_install_app_zip_backup_and_rename(self):
         """替换：旧版挪进 backup_dir；旧 .app 改过名字也一起挪走，不留两份。"""
@@ -7178,9 +7425,8 @@ class InstallTest(unittest.TestCase):
         dest = os.path.join(d, "Applications")
         os.makedirs(os.path.join(dest, "假配件.app", "Contents"))
         os.makedirs(os.path.join(dest, "旧名字.app", "Contents"))
-        with unittest.mock.patch.dict(os.environ, {"LUOKE_ALLOW_UNSIGNED": "1"}):
-            app = download.install_app_zip(z, dest, register=False, backup_dir=os.path.join(d, "prev.noindex"),
-                                           replace=os.path.join(dest, "旧名字.app"))
+        app = download.install_app_zip(z, dest, register=False, backup_dir=os.path.join(d, "prev.noindex"),
+                                       replace=os.path.join(dest, "旧名字.app"), verify=False)
         self.assertTrue(os.path.isdir(os.path.join(app, "Contents", "Resources")))
         self.assertFalse(os.path.exists(os.path.join(dest, "旧名字.app")))
         self.assertTrue(os.path.isdir(os.path.join(d, "prev.noindex", "假配件.app")))
@@ -7191,15 +7437,13 @@ class InstallTest(unittest.TestCase):
         d = tempfile.mkdtemp()
         z = self.fake_app_zip(d)
         dest = os.path.join(d, "Applications")
-        unittest.mock.patch.dict(os.environ, {"LUOKE_ALLOW_UNSIGNED": "1"}).start()
-        self.addCleanup(unittest.mock.patch.stopall)
-        app = download.install_app_zip(z, dest, expect_bundle_id="ai.luoke.fake", register=False)
+        app = download.install_app_zip(z, dest, expect_bundle_id="ai.luoke.fake", register=False, verify=False)
         self.assertTrue(os.path.isdir(os.path.join(app, "Contents", "Resources")))
         self.assertEqual(os.path.basename(app), "假配件.app")
         with self.assertRaises(download.DownloadError):
-            download.install_app_zip(z, dest, expect_bundle_id="ai.luoke.other")
+            download.install_app_zip(z, dest, expect_bundle_id="ai.luoke.other", verify=False)
         with self.assertRaises(download.DownloadError):
-            download.install_app_zip(z, dest, expect_name="oMLX.app")
+            download.install_app_zip(z, dest, expect_name="oMLX.app", verify=False)
         self.assertFalse(glob_any(os.path.dirname(z), "luoke-install-*"))     # 暂存目录清掉了
 
     def test_engine_app_matching(self):
@@ -7221,7 +7465,7 @@ class InstallTest(unittest.TestCase):
         # luoke-core#34：一批引擎包下完以后，只装应用的下一批不停引擎、不换 Engine 对象
         from luoke_core.hub import Hub
         d = tempfile.mkdtemp()
-        h = Hub(Recipe.load(RECIPE), d, d, lab=True, accessory_dirs=[d], mem_gb=32, smoke=False)
+        h = Hub(omlx_recipe(), d, d, lab=True, accessory_dirs=[d], mem_gb=32, smoke=False)
         os.makedirs(os.path.join(d, "engines", h.recipe.engine["version"], "oMLX.app", "Contents"))
         manifest = {"items": {"engine": {"kind": "engine"}, "luoke-mail": {"kind": "accessory"}}}
         stops = []
@@ -7284,6 +7528,90 @@ class InstallTest(unittest.TestCase):
             self.assertEqual(batches[-1], ["c"])
             self.assertEqual(h.downloads["c"]["state"], "done")
 
+    def test_status_hides_last_smoke_result_until_redownload_finishes(self):
+        # 首次设置里引擎包没下下来、点重试：下完到重新试跑出结果之前，/status 还报着上一次的「没通过」，
+        # 向导一换到试跑这一步就闪「本机试跑没通过」。下完模型或引擎包起，到收尾做完，只报"正在检查"
+        from luoke_core import hub as hubmod
+        d = tempfile.mkdtemp()
+        h = hubmod.Hub(Recipe.load(RECIPE), d, d, lab=True, accessory_dirs=[d], mem_gb=32, smoke=False)
+        h.release_path = os.path.join(d, "release.json")
+        open(h.release_path, "w").close()
+        failed = {"combo": "x", "method": hubmod.SMOKE_METHOD, "ok": False, "date": "2026-12-01 10:00", "error": "RuntimeError: status 500"}
+        h.state["smoke"] = dict(failed)
+        hd = object.__new__(hubmod.Handler)
+        hd.hub = h
+        manifest = {"items": {"m": {"kind": "model", "files": [{"path": "m", "size": 1}]},
+                              "app": {"kind": "accessory", "files": [{"path": "app.zip", "size": 1}]}}}
+        finishing, release, seen = threading.Event(), threading.Event(), []
+
+        def after_downloads(_m, names):
+            seen.append((list(names), hd._status()["smoke"]))
+            finishing.set()
+            release.wait(5)                  # 收尾：重启引擎、重新试跑要一会儿
+
+        with unittest.mock.patch("luoke_core.download.load_manifest", return_value=manifest), \
+                unittest.mock.patch("luoke_core.download.fetch_item", return_value=None), \
+                unittest.mock.patch.object(h, "_after_downloads", after_downloads):
+            h.start_downloads(["m"])
+            self.assertTrue(finishing.wait(5))
+            self.assertEqual(h.downloads["m"]["state"], "done")      # 界面看得到下完了……
+            sm = hd._status()["smoke"]
+            self.assertIsNone(sm["ok"])                                # ……就不能再看到旧的「没通过」
+            self.assertTrue(sm["running"])
+            self.assertFalse(sm["deferred"])
+            self.assertEqual(h.state["smoke"], failed)                 # 存着的记录不动（本机速度还按它）
+            release.set()
+            for _ in range(100):
+                if h.download_thread is None:
+                    break
+                time.sleep(0.05)
+            self.assertIsNone(h.download_thread)
+            self.assertEqual(hd._status()["smoke"], failed)            # 收尾做完、没有重新试跑（这里没重启引擎）：照旧报存着的
+            h.start_downloads(["app"])                                 # 只装应用：不重启引擎、不重新试跑，一直报存着的
+            for _ in range(100):
+                if h.download_thread is None:
+                    break
+                time.sleep(0.05)
+        self.assertEqual(seen[0][1]["ok"], None)
+        self.assertEqual(seen[1][0], ["app"])
+        self.assertEqual(seen[1][1], failed)
+
+    def test_status_hides_last_smoke_result_once_recheck_is_accepted(self):
+        # 升级卡片「本机试跑」没通过、点重试：主控接下「重新检查」以后，/status 不能还报上一次的「没通过」（检查要先等模型空出来，
+        # 之前这段时间里卡片按旧结论马上又判失败）
+        from luoke_core import hub as hubmod
+        d = tempfile.mkdtemp()
+        h = hubmod.Hub(Recipe.load(RECIPE), d, d, lab=True, accessory_dirs=[d], mem_gb=32, smoke=False)
+        h.phase = "running"
+        failed = {"combo": "x", "method": hubmod.SMOKE_METHOD, "ok": False, "date": "2026-12-01 10:00", "error": "RuntimeError: status 500"}
+        h.state["smoke"] = dict(failed)
+        hd = object.__new__(hubmod.Handler)
+        hd.hub = h
+        hd.path, hd.headers = "/smoke", {}
+        hd.require_hub = lambda *a, **k: None
+        answers = []
+        hd._json = lambda code, obj: answers.append(obj)
+        started, release = threading.Event(), threading.Event()
+        passed = dict(failed, ok=True, error=None)
+
+        def smoke_check(force=False):
+            started.set()
+            release.wait(5)                  # 等模型空出来、加载、试跑
+            h.state["smoke"] = passed
+            return passed
+
+        h.smoke_check = smoke_check
+        hd._route("POST")
+        self.assertEqual(answers, [{"started": True}])
+        self.assertIsNone(hd._status()["smoke"]["ok"])                 # 回答以后马上看：不是旧的「没通过」
+        self.assertTrue(started.wait(5))
+        release.set()
+        for _ in range(100):
+            if hd._status()["smoke"] == passed:
+                break
+            time.sleep(0.05)
+        self.assertEqual(hd._status()["smoke"], passed)
+
     def test_download_requested_again_while_running_is_not_stuck_queued(self):
         # 11-26：正在下的又点一次「升级」，状态被换成新的 queued、排进队又被滤掉，下完了界面还一直 queued
         from luoke_core.hub import Hub
@@ -7327,7 +7655,7 @@ class InstallTest(unittest.TestCase):
     def test_needed_downloads_and_install_dirs(self):
         from luoke_core.hub import Hub
         d = tempfile.mkdtemp()
-        h = Hub(Recipe.load(RECIPE), d, d, lab=True, accessory_dirs=[d], mem_gb=32, smoke=False)
+        h = Hub(omlx_recipe(), d, d, lab=True, accessory_dirs=[d], mem_gb=32, smoke=False)
         self.assertEqual(h.apps_dir, os.path.join(d, "Applications.noindex"))         # 实验室构建不碰 ~/Applications，目录不被 Spotlight 索引
         self.assertIn(h.apps_dir, h.accessory_dirs)
         need = h.needed_downloads()
@@ -7416,7 +7744,7 @@ class InstallTest(unittest.TestCase):
         from luoke_core.hub import Hub
         for have, lab in (("0.3.9", False), (None, False), ("0.3.9", True)):     # None：版本和配方的一样
             d = tempfile.mkdtemp()
-            recipe = Recipe.load(RECIPE)
+            recipe = omlx_recipe()
             want = recipe.engine["version"][len("omlx-"):]
             user = os.path.join(d, "Applications", "oMLX.app")          # 配方 engine.app 指的那份：在，omlx-cli 也在
             os.makedirs(os.path.join(user, "Contents", "MacOS"))
@@ -7449,7 +7777,7 @@ class InstallTest(unittest.TestCase):
                 self.assertFalse(h.engine_missing())
         # 开发版（没有发布清单）照旧用本机版本一致的那份
         d = tempfile.mkdtemp()
-        recipe = Recipe.load(RECIPE)
+        recipe = omlx_recipe()
         user = os.path.join(d, "oMLX.app")
         os.makedirs(os.path.join(user, "Contents", "MacOS"))
         with open(os.path.join(user, "Contents", "Info.plist"), "wb") as f:
@@ -7505,7 +7833,7 @@ class SocketBacklogTest(unittest.TestCase):
 
 
 class EndpointTest(unittest.TestCase):
-    """给高级用户的本机端点（顶层 ADR 0014 修订）：鉴权和本机限制、登记模型只读只克隆、换模型要等手上的请求、后台让路。"""
+    """给高级用户的本机端点（顶层 ADR 0014 修订）：鉴权和本机限制、只服务底座、旧版登记的模型不认、换模型要等手上的请求。"""
 
     def fake_engine(self, record):
         import http.server, socketserver, threading as _t
@@ -7559,12 +7887,9 @@ class EndpointTest(unittest.TestCase):
             h.engine.loaded = m
             return 0.1
         h.engine.load = fake_load
-        def fake_extra(m):
-            h.engine.extras.add(m)
-            return 0.1
-        h.engine.load_extra = fake_extra
-        h.engine.resolve = lambda want: {"gemma-4-26b-a4b-it-8bit": "gemma-4-26b-a4b-it-8bit"}.get(want, want if want.startswith("user-") else None)
-        h.base_id = "gemma-4-26b-a4b-it-8bit"
+        # 引擎先列出旧版登记留下的 user-<底座目录名>：用真的 resolve，base_id 照样是配方那份
+        h.engine.models = lambda: ["user-gemma-4-26b-a4b-it-8bit", "gemma-4-26b-a4b-it-8bit"]
+        h.base_id = h.engine.resolve("gemma-4-26b-a4b-it-8bit")
         h.phase = "running"
         port = h.endpoint.start(endpoint_port_free())
         self.addCleanup(h.endpoint.stop)
@@ -7693,42 +8018,102 @@ class EndpointTest(unittest.TestCase):
         two = self.raw(port, get_k + get_k.replace(b"\r\n\r\n", b"\r\nConnection: close\r\n\r\n"))
         self.assertEqual(two, [b"200", b"200"])
 
-    def test_chat_base_and_user_model_and_background_yields(self):
+    def test_chat_base_only_and_registered_models_are_ignored(self):
+        """只服务配方的底座。以前登记的用户模型（user-models.json 和模型目录里的 user-<名字>）留在盘上不动，但不列出、不加载；
+        登记接口没有了（登记的权重没核过哈希）。"""
         from luoke_core import endpoint as ep
         h, port, record, loads, d = self.hub_with_endpoint()
         key = ep.load_key(h.env_dir)
-        st, data = self.call(port, "POST", "/v1/chat/completions", {"model": h.base_name, "messages": [{"role": "user", "content": "x"}]}, key=key)
+        # 旧版留下的登记表和克隆
+        left = os.path.join(h.model_dir, "user-Flash-Next")
+        os.makedirs(left)
+        open(os.path.join(left, "config.json"), "w").write("{}")
+        open(os.path.join(left, "model.safetensors"), "wb").write(b"\0" * 100)
+        reg = os.path.join(h.env_dir, "user-models.json")
+        with open(reg, "w") as f:
+            json.dump({"models": [{"name": "Flash-Next", "dir": "user-Flash-Next", "size_gb": 0.0, "how": "clone", "source": left}]}, f)
+        st, data = self.call(port, "GET", "/v1/models", key=key)
         self.assertEqual(st, 200)
-        self.assertEqual(record[-1]["model"], h.base_id)                                             # 名字换成引擎里的 id
-        # 登记一个用户模型：只读、只克隆，原目录不动
-        src = os.path.join(d, "omlx", "Flash-Next")
-        os.makedirs(src)
-        with open(os.path.join(src, "config.json"), "w") as f:
-            f.write("{}")
-        with open(os.path.join(src, "model.safetensors"), "wb") as f:
-            f.write(b"\\0" * 1000)
-        before = {n: os.stat(os.path.join(src, n)).st_mtime for n in os.listdir(src)}
-        with unittest.mock.patch.object(h, "restart_engine", lambda: None):
-            m = h.register_user_model(src)
-        self.assertEqual({n: os.stat(os.path.join(src, n)).st_mtime for n in os.listdir(src)}, before)
-        self.assertTrue(os.path.isfile(os.path.join(h.model_dir, m["dir"], "model.safetensors")))
-        name = ep.USER_PREFIX + m["name"]
-        h.fits_alongside = lambda size: False                    # 这条测的是放不下、要独占换模型的那条路
-        st, data = self.call(port, "POST", "/v1/chat/completions", {"model": name, "stream": True, "messages": [{"role": "user", "content": "x"}]}, key=key)
+        self.assertEqual([m["id"] for m in json.loads(data)["data"]], [h.base_name])
+        self.assertNotIn("user_models", h.endpoint_status())
+        st, data = self.call(port, "POST", "/v1/chat/completions", {"model": h.base_name, "stream": True, "messages": [{"role": "user", "content": "x"}]}, key=key)
         self.assertEqual(st, 200)
         self.assertIn(b"data: [DONE]", data)
-        self.assertEqual(loads[-1], m["dir"])
+        self.assertEqual(h.base_id, "gemma-4-26b-a4b-it-8bit")
+        self.assertEqual(record[-1]["model"], h.base_id)                                             # 名字换成引擎里的 id
         self.assertTrue(record[-1]["stream_options"]["include_usage"])
-        self.assertTrue(h.is_user_model(h.engine.loaded))
-        # 用户模型占着引擎：后台的生成请求被挡（busy / endpoint）
+        for name in ("user/Flash-Next", "user-Flash-Next", "nope"):
+            self.assertEqual(self.call(port, "POST", "/v1/chat/completions", {"model": name, "messages": [{"role": "user", "content": "x"}]}, key=key)[0], 404)
+        self.assertEqual(loads, [h.base_id])                                                         # 只加载过底座
+        self.assertTrue(os.path.isfile(os.path.join(left, "model.safetensors")))                    # 用户的文件不动
+        self.assertTrue(os.path.isfile(reg))
         st2 = h.endpoint_status()
-        self.assertEqual(st2["usage_today"]["requests"], 2)
-        self.assertEqual(st2["usage_today"]["completion_tokens"], 2)
+        self.assertEqual(st2["usage_today"]["requests"], 1)
+        self.assertEqual(st2["usage_today"]["completion_tokens"], 1)
         out = h.output_status()                                          # 生成了多少 token：本机接口的也算
-        self.assertEqual((out["today"], out["total"], out["since"]), (2, 2, time.strftime("%Y-%m-%d")))
+        self.assertEqual((out["today"], out["total"], out["since"]), (1, 1, time.strftime("%Y-%m-%d")))
         self.assertEqual(h.queue_status()["running"], [])                # 做完了：本机接口不在正在做的里
-        self.assertEqual(self.call(port, "POST", "/v1/chat/completions", {"model": "nope", "messages": []}, key=key)[0], 404)
-        self.assertEqual(self.call(port, "POST", "/v1/chat/completions", {"model": ep.USER_PREFIX + "missing", "messages": []}, key=key)[0], 404)
+        self.assertFalse(hasattr(ep, "UserModels"))
+        # 登记接口没有了：真发一次（主控本体的身份），答 400
+        from luoke_core.hub import serve
+        from luoke_core.client import HubClient, HubError
+        sd = tempfile.mkdtemp(prefix="lk"); self.addCleanup(shutil.rmtree, sd, True); sock = os.path.join(sd, "h.sock")
+        srv = serve(h, sock)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        c = HubClient("luoke-core/1", sock)
+        self.assertIn("key", c._call("GET", "/endpoint"))                 # 同一条路由的别的接口照旧
+        # 不带请求体：主控对不认识的路由不读请求体就答 400、关连接，带了体的客户端偶尔还没发完就被断（Broken pipe）
+        for path in ("/endpoint/models", "/endpoint/models/remove"):
+            with self.assertRaises(HubError) as cm:
+                c._call("POST", path)
+            self.assertEqual((cm.exception.status, cm.exception.code), (400, "invalid_request"))
+        self.assertTrue(os.path.isfile(os.path.join(left, "model.safetensors")))
+
+    def test_resolve_never_picks_a_registered_copy(self):
+        """登记过自己那份底座的用户，盘上留着 user-<底座目录名>；包含判断对它也成立。不管引擎先列谁，都认配方那份；只有 user- 的不认。"""
+        from luoke_core.engine import Engine
+        d = tempfile.mkdtemp(); self.addCleanup(shutil.rmtree, d, True)
+        e = Engine(os.path.join(d, "x.app"), os.path.join(d, "engine"), os.path.join(d, "models"), 10)
+        base = "gemma-4-26b-a4b-it-8bit"
+        for ids in (["user-" + base, base], [base, "user-" + base], ["models/user-" + base, "models/" + base]):
+            e.models = lambda ids=ids: ids
+            self.assertEqual(e.resolve(base), next(i for i in ids if "user-" not in i))
+        e.models = lambda: ["user-" + base, "x/user-" + base + "-copy"]
+        self.assertIsNone(e.resolve(base))
+        e.models = lambda: [base + "-mlx"]
+        self.assertEqual(e.resolve(base), base + "-mlx")                  # 没有完全相等的才退到包含
+
+    def test_registered_copies_move_out_of_the_model_dir_before_the_engine_starts(self):
+        """起引擎前把旧版登记的 user-<名字> 挪到模型目录旁边的 retired-user-models/，不删：引擎看不见、不读它们的 config.json；
+        链接挪的是链接本身，用户的原目录不动；底座和别的不动。"""
+        from luoke_core.engine import Engine, EngineError, RETIRED_DIR, retire_registered_models
+        d = tempfile.mkdtemp(); self.addCleanup(shutil.rmtree, d, True)
+        models = os.path.join(d, "models")
+        os.makedirs(os.path.join(models, "gemma-4-26b-a4b-it-8bit"))
+        os.makedirs(os.path.join(models, "user-Flash"))
+        open(os.path.join(models, "user-Flash", "config.json"), "w").write("{}")
+        src = os.path.join(d, "mine", "Small")
+        os.makedirs(src)
+        open(os.path.join(src, "config.json"), "w").write("{}")
+        os.symlink(src, os.path.join(models, "user-Small"))
+        logs = []
+        e = Engine(os.path.join(d, "x.app"), os.path.join(d, "engine"), models, 10, log=logs.append)
+        with unittest.mock.patch("luoke_core.engine.subprocess.Popen", side_effect=OSError("no engine")):
+            with self.assertRaises((OSError, EngineError)):
+                _REAL_ENGINE_START(e)
+        self.assertEqual(sorted(os.listdir(models)), ["gemma-4-26b-a4b-it-8bit"])
+        retired = os.path.join(d, RETIRED_DIR)
+        self.assertEqual(sorted(os.listdir(retired)), ["user-Flash", "user-Small"])
+        self.assertTrue(os.path.isfile(os.path.join(retired, "user-Flash", "config.json")))
+        self.assertEqual(os.readlink(os.path.join(retired, "user-Small")), src)
+        self.assertTrue(os.path.isfile(os.path.join(src, "config.json")))           # 用户的原目录不动
+        self.assertTrue(any("moved 2 registered model(s)" in l for l in logs))
+        os.makedirs(os.path.join(models, "user-Flash"))                              # 再来一份同名的：不覆盖
+        self.assertEqual(retire_registered_models(models, logs.append), ["user-Flash"])
+        self.assertEqual(len([n for n in os.listdir(retired) if n.startswith("user-Flash")]), 2)
+        self.assertEqual(retire_registered_models(os.path.join(d, "none"), logs.append), [])
 
     def test_user_set_and_empty_key(self):
         """10-19：密钥能自己填（例如沿用 oMLX 那把）、能留空（不校验）；Host 和 Origin 两道照旧。"""
@@ -7777,85 +8162,22 @@ class EndpointTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             cli.pick(["a", "b"], "c")                                          # 没有这个模型
 
-    def test_big_user_model_gets_the_balanced_ceiling(self):
-        """10-19：Flash-Next 111.55 GB 在用户自己的 oMLX（balanced 档）上跑得动，主控却按 93 GB 的底座预算挡了。
-        独占时天花板照 balanced 留约 8%（128 GB 上 ~119 GB），由 oMLX 最后把关；换回底座时还原本档预算。"""
-        from luoke_core import endpoint as ep
-        h, port, record, loads, d = self.hub_with_endpoint()
-        key = ep.load_key(h.env_dir)
-        ceilings = []
-        h.engine.set_ceiling = lambda gb: ceilings.append(gb) or setattr(h.engine, "guard_gb", gb) or True
-        reg = {"name": "Flash", "dir": "user-Flash", "size_gb": 111.55, "how": "clone", "source": "/x"}
-        h.user_models.list = lambda: [reg]
-        h.user_models.get = lambda n: reg if n == "Flash" else None
-        self.assertAlmostEqual(h.exclusive_ceiling_gb(), 128 - 8 - h.specials_running_gb() - 1, places=1)
-        st, _ = self.call(port, "POST", "/v1/chat/completions", {"model": "user/Flash", "messages": [{"role": "user", "content": "x"}]}, key=key)
-        self.assertEqual(st, 200)
-        self.assertEqual(loads[-1], "user-Flash")                     # 独占（和底座放不下）
-        self.assertEqual(ceilings[-1], h.exclusive_ceiling_gb())
-        h.engine.alive = lambda: True
-        h.load_base()                                                 # 换回底座：天花板还原
-        self.assertEqual(ceilings[-1], round(h.tier["guard_gb"] - h.specials_running_gb(), 1))
-        reg["size_gb"] = 500.0
-        st, _ = self.call(port, "POST", "/v1/chat/completions", {"model": "user/Flash", "messages": [{"role": "user", "content": "x"}]}, key=key)
-        self.assertEqual(st, 507)                                     # 真放不下的照旧答 507
-
-    def test_small_user_model_loads_alongside_the_base(self):
-        """luoke-top 10-19 实测：3 GB 的模型把 26B 底座挤掉了。放得下就一起加载，底座不动；放不下才独占。"""
-        from luoke_core import endpoint as ep
-        h, port, record, loads, d = self.hub_with_endpoint()
-        key = ep.load_key(h.env_dir)
-        h.engine.loaded = h.base_id
-        extras = []
-        def fake_extra(m):
-            extras.append(m)
-            h.engine.extras.add(m)
-            return 0.1
-        h.engine.load_extra = fake_extra
-        src = os.path.join(d, "small")
-        os.makedirs(src)
-        open(os.path.join(src, "config.json"), "w").write("{}")
-        open(os.path.join(src, "w.safetensors"), "wb").write(b"\0" * 100)
-        with unittest.mock.patch.object(h, "restart_engine", lambda: None):
-            m = h.register_user_model(src)
-        with unittest.mock.patch.object(machine, "memory_sample", lambda: {"wired_gb": 40.0}):
-            st, _ = self.call(port, "POST", "/v1/chat/completions", {"model": ep.USER_PREFIX + m["name"], "messages": [{"role": "user", "content": "x"}]}, key=key)
-        self.assertEqual(st, 200)
-        self.assertEqual(extras, [m["dir"]])               # 一起加载
-        self.assertEqual(h.engine.loaded, h.base_id)        # 底座还在
-        self.assertNotIn(m["dir"], loads)                   # 没走独占加载
-        self.assertFalse(h.is_user_model(h.engine.loaded))  # 后台不用让路
-        # 放不下（机器上真剩的内存不够）：走独占，换掉底座
-        h.engine.extras.clear()
-        with unittest.mock.patch.object(machine, "memory_sample", lambda: {"wired_gb": 1e9}):
-            st, _ = self.call(port, "POST", "/v1/chat/completions", {"model": ep.USER_PREFIX + m["name"], "messages": [{"role": "user", "content": "x"}]}, key=key)
-        self.assertEqual(st, 200)
-        self.assertEqual(loads[-1], m["dir"])
-
     def test_model_slot_waits_for_requests_on_the_other_model(self):
         from luoke_core.hub import Hub
         import threading as _t
         d = tempfile.mkdtemp()
         h = Hub(Recipe.load(RECIPE), d, d, lab=True, accessory_dirs=[d], mem_gb=128, smoke=False)
-        h.engine.loaded = "user-big"
-        self.assertTrue(h.acquire_model("user-big"))
+        h.engine.loaded = "other"
+        self.assertTrue(h.acquire_model("other"))
         got = []
         t = _t.Thread(target=lambda: got.append(h.acquire_model("base", timeout=5)))
         t.start()
         time.sleep(0.3)
-        self.assertEqual(got, [])                     # 用户模型还在用：底座等着
-        h.release_model("user-big")
+        self.assertEqual(got, [])                     # 另一个模型还在用：底座等着
+        h.release_model("other")
         t.join(5)
         self.assertEqual(got, [True])
-        self.assertFalse(h.acquire_model("user-big", timeout=0.2))   # 底座放行了、还没加载（引擎里还是 user-big）：用户模型也得等
-
-    def test_register_rejects_non_models(self):
-        from luoke_core import endpoint as ep
-        d = tempfile.mkdtemp()
-        reg = ep.UserModels(d, os.path.join(d, "models"), lambda s: None)
-        with self.assertRaises(ValueError):
-            reg.add(d)                                 # 不是模型目录
-        self.assertEqual(ep.slug("Qwen3.8 Flash/Next!"), "Qwen3.8-Flash-Next")
+        self.assertFalse(h.acquire_model("other", timeout=0.2))   # 底座放行了、还没加载（引擎里还是 other）：另一个也得等
 
 
 def endpoint_port_free():
@@ -8305,6 +8627,108 @@ class ImeSummaryTest(unittest.TestCase):
         self.assertTrue(release.summarize_ime_predict({"score": {"top1_when_shown_pct": 47.8}})["hard_ok"])
 
 
+class GpuLockTest(unittest.TestCase):
+    """出版评测开评前替自己的进程拿本机共用的 GPU 锁、不等：空着就拿；被别人拿着照评、记下持有者、报告写明用时不可比；
+    评完再看一眼，锁已经不是自己的也记；没配、工具不在、工具出错都不挡评测；从不调 release。"""
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("release_tool_gpu", os.path.join(ROOT, "tools", "release.py"))
+        cls.rel = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.rel)
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.lab = os.path.join(self.d, "lab.json")
+        self.tool = os.path.join(self.d, "gpu-lock")
+        self.calls = os.path.join(self.d, "calls")
+        p = unittest.mock.patch.object(self.rel.lab_config, "PATH", self.lab)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def configure(self, tool=None):
+        json.dump({"gpu_lock": tool or self.tool}, open(self.lab, "w"))
+
+    def fake_tool(self, rc, stderr="", status="free"):
+        """假的锁工具：记下每次的参数；acquire 按给的退出码和 stderr 答，status 答给的一行。"""
+        open(self.tool + ".err", "w").write(stderr)
+        open(self.tool + ".status", "w").write(status + "\n")
+        with open(self.tool, "w") as f:
+            f.write("#!/bin/sh\n"
+                    f'printf "%s\\n" "$*" >> {self.calls}\n'
+                    f'if [ "$1" = acquire ]; then cat {self.tool}.err >&2; exit {rc}; fi\n'
+                    f'if [ "$1" = status ]; then cat {self.tool}.status; exit 0; fi\n'
+                    "exit 2\n")
+        os.chmod(self.tool, 0o755)
+        self.configure()
+
+    def called(self):
+        try:
+            return open(self.calls).read().splitlines()
+        except FileNotFoundError:
+            return []
+
+    def take(self):
+        with unittest.mock.patch.object(self.rel, "say", lambda m: None):
+            return self.rel.take_gpu_lock("luoke release eval internal-1130 (128 GB)")
+
+    def test_free_lock_is_taken_for_this_process_without_waiting(self):
+        self.fake_tool(0)
+        self.assertEqual(self.take(), {"state": "held"})
+        self.assertEqual(self.called(), [f"acquire --pid {os.getpid()} --what luoke release eval internal-1130 (128 GB) --for 8h"])
+
+    def test_tool_path_with_tilde_is_expanded(self):
+        self.fake_tool(0)
+        self.configure("~/gpu-lock")
+        with unittest.mock.patch.dict(os.environ, HOME=self.d):
+            self.assertEqual(self.take(), {"state": "held"})
+
+    def test_lock_that_is_no_longer_ours_at_the_end_is_reported(self):
+        """评完时看 status：还是本账户、本进程拿着就不记；到点失效（free）、被人拿走都答 lost；看不了不挡出版。"""
+        import getpass
+        mine = f"held by {getpass.getuser()} (pid {os.getpid()}) since 12-01 10:00, until 12-01 18:00: luoke release eval"
+        other = "held by qa (pid 7) since 12-01 12:00, until 12-01 15:00: nightly benchmark"
+        check = lambda: unittest.mock.patch.object(self.rel, "say", lambda m: None)
+        for status, want in ((mine, None), ("free", {"state": "lost", "holder": "free"}), (other, {"state": "lost", "holder": other})):
+            self.fake_tool(0, status=status)
+            with check():
+                self.assertEqual(self.rel.check_gpu_lock(), want)
+        self.fake_tool(0, status="")                         # status 什么都没答
+        with check():
+            self.assertIsNone(self.rel.check_gpu_lock())
+        with check(), unittest.mock.patch.object(self.rel.subprocess, "run", side_effect=subprocess.TimeoutExpired("gpu-lock", 60)):
+            self.assertIsNone(self.rel.check_gpu_lock())
+        self.assertFalse([c for c in self.called() if c.split()[0] == "release"])
+
+    def test_lock_held_by_someone_else_is_recorded_and_eval_goes_on(self):
+        held = "held by qa (pid 7) since 11-30 20:00, until 11-30 23:00: nightly benchmark"
+        self.fake_tool(1, stderr=held + "\n")
+        self.assertEqual(self.take(), {"state": "contended", "holder": held})
+        os.remove(self.calls)
+        self.fake_tool(1, stderr="", status=held)        # 工具没在 stderr 写持有者：问一次 status
+        self.assertEqual(self.take(), {"state": "contended", "holder": held})
+        self.assertEqual([c.split()[0] for c in self.called()], ["acquire", "status"])
+
+    def test_not_configured_or_missing_tool_is_skipped(self):
+        self.assertEqual(self.take(), {"state": "off"})                  # 没有实验室配置
+        json.dump({"machines": {}}, open(self.lab, "w"))
+        self.assertEqual(self.take(), {"state": "off"})                  # 有配置、没写 gpu_lock
+        self.configure(os.path.join(self.d, "not-there"))
+        self.assertEqual(self.take(), {"state": "off"})                  # 写了、工具不在
+        self.assertEqual(self.called(), [])
+
+    def test_tool_errors_never_stop_the_eval(self):
+        self.fake_tool(2, stderr="usage: gpu-lock ...\n")
+        self.assertEqual(self.take(), {"state": "error", "error": "usage: gpu-lock ..."})
+        with unittest.mock.patch.object(self.rel.subprocess, "run", side_effect=subprocess.TimeoutExpired("gpu-lock", 60)):
+            self.assertEqual(self.take()["state"], "error")
+        open(self.lab, "w").write("{not json")
+        self.assertEqual(self.take()["state"], "error")
+        self.assertFalse([c for c in self.called() if c.split()[0] == "release"])
+
+
 class LabConfigTest(unittest.TestCase):
     def test_lab_config_supplies_remote_tiers_and_none_means_local_only(self):
         """主机表、请求 issue、账号不进公开的树（10-28）：从实验室配置读；没有配置时别的档不能拿本机冒充。"""
@@ -8345,7 +8769,7 @@ class BundledEngineReleaseTest(unittest.TestCase):
     def recipe(self, version, commit=None):
         with open(os.path.join(ROOT, "recipes", "dev.json"), encoding="utf-8") as f:
             data = json.load(f)
-        data["engine"] = dict(data["engine"], version=version)
+        data["engine"] = dict({k: v for k, v in data["engine"].items() if k != "commit"}, version=version)
         if commit is not None:
             data["engine"]["commit"] = commit
         return Recipe(data)
@@ -8354,7 +8778,7 @@ class BundledEngineReleaseTest(unittest.TestCase):
         p = os.path.join(self.d, name)
         with open(os.path.join(ROOT, "recipes", "dev.json"), encoding="utf-8") as f:
             data = json.load(f)
-        data["engine"] = dict(data["engine"], version=version)
+        data["engine"] = dict({k: v for k, v in data["engine"].items() if k != "commit"}, version=version)
         if commit is not None:
             data["engine"]["commit"] = commit
         with open(p, "w", encoding="utf-8") as f:
@@ -8548,16 +8972,6 @@ for f in LICENSE NOTICE THIRD-PARTY-PACKAGES.txt THIRD-PARTY-LICENSES.txt; do ec
             self.assertIn("引擎 不明", ib.unevaluated_engine(now, "internal-0101"))
             self.assertEqual(ib.engine_label(ib.release_recipe("internal-1116")), "螺壳引擎 0.1.0（1111111）")
 
-    def test_a_luoke_engine_recipe_is_only_released_without_evaluation(self):
-        """评测还跑不了螺壳引擎：内部版要 --no-eval，beta、候选版、正式版不出。"""
-        ib = self.ib
-        engine, omlx = self.template("luoke-engine-0.1.0", "a" * 40), self.template("omlx-0.7.2", name="omlx.json")
-        ib.check_engine_eval("internal-1116", engine, True)
-        for tag in ("internal-1116", "beta2", "beta2-rc1", "local-1116-1200"):
-            ib.check_engine_eval(tag, omlx, False)
-            with self.assertRaises(SystemExit, msg=tag):
-                ib.check_engine_eval(tag, engine, False)
-
     def test_release_report_says_the_engine_was_not_evaluated(self):
         import importlib.util
         spec = importlib.util.spec_from_file_location("release_report", os.path.join(ROOT, "tools", "release_report.py"))
@@ -8585,3 +8999,669 @@ class WindowSizingTest(unittest.TestCase):
                         if "sizingOptions = .preferredContentSize" in f.read():
                             hits.append(name)
         self.assertEqual(hits, [])
+
+
+class CeilingBelowBaseTest(unittest.TestCase):
+    """内存上限降到底座以下（luoke-core#199，11-27 早会定）：螺壳引擎改小上限不卸已加载的模型，
+    底座放不下主控就卸掉它、置 memory_refused，生成任务直接答内存不够；上限调回就清掉。"""
+
+    def hub(self):
+        from luoke_core.hub import Hub
+        d = tempfile.mkdtemp()
+        h = Hub(Recipe.load(RECIPE), d, d, lab=True, accessory_dirs=[d], mem_gb=32, smoke=False)
+        h.engine_missing = lambda: False
+        h.base_id = "Qwen3.5-9B-4bit"
+        os.makedirs(h.model_dir_of(h.base_name), exist_ok=True)
+        h.engine.alive = lambda: True
+        h.engine.serving = lambda: True
+        h.engine.loaded = h.base_id
+        unloaded = []
+
+        def unload(m=None):
+            unloaded.append(m)
+            if h.engine.loaded == m:
+                h.engine.loaded = None
+            return True
+        h.engine.unload = unload
+
+        def set_ceiling(gb):
+            h.engine.guard_gb = gb
+            return True
+        h.engine.set_ceiling = set_ceiling
+        return h, unloaded
+
+    def test_base_unloaded_only_when_it_does_not_fit(self):
+        h, unloaded = self.hub()
+        m = h.recipe.model(h.base_name)
+        size = float(m.get("size_gb", m["wired_gb"]))
+        self.assertTrue(h.set_ceiling(size + 1))         # 底座放得下：不卸
+        self.assertEqual(unloaded, [])
+        self.assertIsNone(h.memory_refused)
+        self.assertTrue(h.set_ceiling(4))                 # 底座放不下：卸底座、置 memory_refused
+        self.assertEqual(unloaded, [h.base_id])
+        self.assertEqual(h.memory_refused["ceiling_gb"], 4)
+        self.assertFalse(h.fits_memory(h.base_name))
+        from luoke_core.engine import EngineError
+        with self.assertRaises(EngineError):
+            h.load_base()
+        self.assertTrue(h.set_ceiling(20))                # 调回：清掉，不再卸
+        self.assertIsNone(h.memory_refused)
+        self.assertEqual(len(unloaded), 1)
+
+    def test_zero_means_no_ceiling(self):
+        h, unloaded = self.hub()
+        h.set_ceiling(0)
+        self.assertEqual(unloaded, [])
+        self.assertIsNone(h.memory_refused)
+
+
+class AccessorySignatureScanTest(unittest.TestCase):
+    """H8 主控那半的静态层：单独安装的配件扫到时核签名，核过才列出、才排空闲任务、才算认得的名字（ADR 0008 版本不锁，身份必须核）。"""
+
+    IME = "ai.luoke.inputmethod.Luoke"
+
+    def write_app(self, d, name, accessory, bundle_id, type_="app", jobs=None, plist_bid=None):
+        app = os.path.join(d, name)
+        os.makedirs(os.path.join(app, "Contents", "Resources"), exist_ok=True)
+        os.makedirs(os.path.join(app, "Contents", "MacOS"), exist_ok=True)
+        with open(os.path.join(app, "Contents", "Info.plist"), "wb") as f:
+            plistlib.dump({"CFBundleIdentifier": plist_bid or bundle_id, "CFBundleExecutable": "main"}, f)
+        m = {"contract": 1, "accessory": accessory, "bundle_id": bundle_id, "name": accessory, "version": "1", "type": type_,
+             "entry": [], "tasks": []}
+        if jobs:
+            m["jobs"] = jobs
+        with open(os.path.join(app, accessories.MANIFEST_REL), "w", encoding="utf-8") as f:
+            json.dump(m, f)
+        return app
+
+    def dirs(self):
+        root = tempfile.mkdtemp()
+        apps_dir, im_dir = os.path.join(root, "Applications"), os.path.join(root, "Input Methods")
+        os.makedirs(apps_dir)
+        os.makedirs(im_dir)
+        return apps_dir, im_dir
+
+    def checker(self, verdicts=None, calls=None):
+        """按 bundle id 答的假核验：verdicts 里没有的都算过"""
+        verdicts = verdicts or {}
+
+        def check(app, bid):
+            if calls is not None:
+                calls.append((app, bid))
+            why = verdicts.get(bid)
+            return (why, why) if why else None
+        return check
+
+    def scan(self, dirs, sig, hub=None):
+        rejected = []
+        out = accessories.installed(only=dirs, hub=hub, bundled=hub is not None, signatures=sig, rejected=rejected)
+        return out, rejected
+
+    # ---- 要求字符串：本体（Swift）扫配件用逐字同一条 -------------------------------------------------
+    def test_requirement_string_is_pinned(self):
+        """本体那边 CodeSigning 的配件要求要和这一条逐字一样（两边各有测试钉住）"""
+        from luoke_core import download
+        self.assertEqual(
+            download.app_requirement("ai.luoke.inputmethod.Luoke"),
+            'anchor apple generic and identifier "ai.luoke.inputmethod.Luoke" and certificate leaf[subject.OU] = "NJQ5W3T9K5"'
+            ' and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13]'
+            ' and notarized')
+        self.assertEqual(download.app_requirement(None),
+                         'anchor apple generic and certificate leaf[subject.OU] = "NJQ5W3T9K5"'
+                         ' and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13]'
+                         ' and notarized')
+
+    def test_bundle_id_cannot_inject_into_requirement(self):
+        """清单是配件自己写的：bundle id 带引号就能往要求里拼出 or 之类的条件"""
+        from luoke_core import download
+        evil = 'ai.luoke.x" or anchor trusted or identifier "y'
+        with self.assertRaises(ValueError):
+            download.app_requirement(evil)
+        with unittest.mock.patch.object(download.subprocess, "run") as run:
+            self.assertEqual(download.check_app("/nonexistent.app", evil)[0], "identifier")
+        run.assert_not_called()
+        apps_dir, im_dir = self.dirs()
+        self.write_app(apps_dir, "坏.app", "luoke-x", evil)
+        out, rejected = self.scan([apps_dir], accessories.Signatures())
+        self.assertEqual(out, {})
+        self.assertEqual([r["reason"] for r in rejected], ["identifier"])
+
+    # ---- 核不过的不列出、不起空闲任务、不算认得的名字 ------------------------------------------------
+    def test_unverified_app_is_not_listed(self):
+        apps_dir, im_dir = self.dirs()
+        good = self.write_app(im_dir, "螺壳输入法.app", "luoke-ime", self.IME, type_="input-method")
+        bad = self.write_app(apps_dir, "冒充.app", "luoke-fake", "ai.luoke.fake")
+        wrong_team = self.write_app(apps_dir, "别人.app", "luoke-other", "ai.luoke.other")
+        sig = accessories.Signatures(check=self.checker({"ai.luoke.fake": "unsigned", "ai.luoke.other": "team"}))
+        out, rejected = self.scan([apps_dir, im_dir], sig)
+        self.assertEqual(set(out), {self.IME})
+        self.assertEqual(out[self.IME]["_app"], good)
+        self.assertEqual(sorted((r["path"], r["reason"]) for r in rejected), sorted([(bad, "unsigned"), (wrong_team, "team")]))
+        self.assertEqual(set(rejected[0]), {"path", "bundle_id", "accessory", "type", "reason"})     # 只有元数据
+        self.assertEqual(accessories.public_list(out), [d for d in accessories.public_list(out) if d["accessory"] == "luoke-ime"])
+
+    def test_without_signatures_nothing_is_checked(self):
+        """普通的实验室实例（评测）不核：本地出的未签名配件照收"""
+        apps_dir, _ = self.dirs()
+        self.write_app(apps_dir, "本地.app", "luoke-fake", "ai.luoke.fake")
+        out, rejected = self.scan([apps_dir], None)
+        self.assertIn("ai.luoke.fake", out)
+        self.assertEqual(rejected, [])
+
+    def test_bundle_id_mismatch_is_refused(self):
+        """签名过了，但 Info.plist 的 bundle id 和清单不符"""
+        from luoke_core import download
+        apps_dir, _ = self.dirs()
+        app = self.write_app(apps_dir, "假配件.app", "luoke-fake", "ai.luoke.fake", plist_bid="ai.luoke.other")
+        with open(os.path.join(app, "Contents", "CodeResources"), "wb") as f:
+            f.write(b"ticket")
+
+        def run(cmd, **kw):
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        with unittest.mock.patch.object(download.subprocess, "run", side_effect=run):
+            self.assertEqual(download.check_app(app, "ai.luoke.fake")[0], "identifier")
+            out, rejected = self.scan([apps_dir], accessories.Signatures())
+        self.assertEqual(out, {})
+        self.assertEqual(rejected[0]["reason"], "identifier")
+
+    def test_cache_and_recheck_when_manifest_changes(self):
+        """60 秒一次的重扫只看 stat：没变不重核；核完以后清单被改了，重核"""
+        apps_dir, _ = self.dirs()
+        app = self.write_app(apps_dir, "假配件.app", "luoke-fake", "ai.luoke.fake")
+        calls = []
+        sig = accessories.Signatures(check=self.checker(calls=calls))
+        for _ in range(3):
+            out, _r = self.scan([apps_dir], sig)
+            self.assertIn("ai.luoke.fake", out)
+        self.assertEqual(len(calls), 1)
+        mp = os.path.join(app, accessories.MANIFEST_REL)
+        with open(mp, encoding="utf-8") as f:
+            m = json.load(f)
+        m["jobs"] = [{"name": "x", "command": ["-m", "x"]}]
+        with open(mp, "w", encoding="utf-8") as f:
+            json.dump(m, f)
+        os.utime(mp, ns=(time.time_ns(), time.time_ns() + 5_000_000_000))
+        sig.check = self.checker({"ai.luoke.fake": "unsigned"}, calls)      # 改了清单，签名就盖不住了
+        out, rejected = self.scan([apps_dir], sig)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(out, {})
+        self.assertEqual(rejected[0]["reason"], "unsigned")
+
+    def test_changed_while_checking_is_not_accepted(self):
+        """核的时候包在变（核完以后再看一次 stat）：这一轮不收，也不记住"""
+        apps_dir, _ = self.dirs()
+        app = self.write_app(apps_dir, "假配件.app", "luoke-fake", "ai.luoke.fake")
+        mp = os.path.join(app, accessories.MANIFEST_REL)
+        calls = []
+
+        def check(a, bid):
+            calls.append(a)
+            os.utime(mp, ns=(time.time_ns(), time.time_ns() + len(calls) * 7_000_000_000))
+            return None
+        sig = accessories.Signatures(check=check)
+        out, rejected = self.scan([apps_dir], sig)
+        self.assertEqual(out, {})
+        self.assertEqual(rejected[0]["reason"], "changed")
+        self.assertEqual(sig.done, {})
+        sig.check = self.checker(calls=calls)
+        out, _r = self.scan([apps_dir], sig)
+        self.assertIn("ai.luoke.fake", out)
+
+    def test_jobs_not_started_when_app_changed_after_check(self):
+        from luoke_core import jobs as jobsmod
+        apps_dir, _ = self.dirs()
+        app = self.write_app(apps_dir, "假配件.app", "luoke-fake", "ai.luoke.fake",
+                             jobs=[{"name": "learn", "command": ["-m", "x"], "exec": "main"}])
+        out, _r = self.scan([apps_dir], accessories.Signatures(check=self.checker()))
+        m = out["ai.luoke.fake"]
+        self.assertTrue(accessories.signature_unchanged(m))
+        spec = jobsmod.parse_jobs(m)[0]
+        exe = os.path.join(app, "Contents", "MacOS", "main")
+        with open(exe, "w") as f:
+            f.write("#!/bin/sh\n")
+        self.assertFalse(accessories.signature_unchanged(m))
+        state, logs = {"jobs": {}}, []
+        sched = jobsmod.IdleJobs.__new__(jobsmod.IdleJobs)
+        sched.state, sched.save_state, sched.log, sched.now = state, lambda: None, logs.append, time.time
+        with unittest.mock.patch.object(jobsmod.subprocess, "Popen") as popen:
+            sched._launch(spec)
+        popen.assert_not_called()
+        self.assertEqual(state["jobs"][spec["key"]]["reason"], "launch_failed: changed")
+
+    def test_in_place_edit_with_mtime_restored_is_rechecked(self):
+        """原地改清单（字节数不变）再把 mtime 改回去：ctime 照样变，键变了，重核"""
+        apps_dir, _ = self.dirs()
+        app = self.write_app(apps_dir, "假配件.app", "luoke-fake", "ai.luoke.fake")
+        calls = []
+        sig = accessories.Signatures(check=self.checker(calls=calls))
+        out, _r = self.scan([apps_dir], sig)
+        self.assertIn("ai.luoke.fake", out)
+        mp = os.path.join(app, accessories.MANIFEST_REL)
+        st = os.stat(mp)
+        before = accessories.signature_key(app)
+        with open(mp, encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn('"version": "1"', text)
+        time.sleep(0.01)
+        with open(mp, "w", encoding="utf-8") as f:
+            f.write(text.replace('"version": "1"', '"version": "2"'))
+        os.utime(mp, ns=(st.st_atime_ns, st.st_mtime_ns))
+        after = os.stat(mp)
+        self.assertEqual((after.st_size, after.st_mtime_ns), (st.st_size, st.st_mtime_ns))
+        self.assertNotEqual(accessories.signature_key(app), before)
+        out, _r = self.scan([apps_dir], sig)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(out["ai.luoke.fake"]["version"], "2")
+
+    def test_bundle_root_ctime_alone_does_not_force_recheck(self):
+        """打开 .app 时 LaunchServices 往包本身写扩展属性，包那一层的 ctime 会变：这不算包被改了，不重核"""
+        apps_dir, _ = self.dirs()
+        app = self.write_app(apps_dir, "假配件.app", "luoke-fake", "ai.luoke.fake")
+        calls = []
+        sig = accessories.Signatures(check=self.checker(calls=calls))
+        out, _r = self.scan([apps_dir], sig)
+        m = out["ai.luoke.fake"]
+        st = os.stat(app)
+        time.sleep(0.01)
+        os.chmod(app, st.st_mode)        # 只改 ctime
+        os.utime(app, ns=(st.st_atime_ns, st.st_mtime_ns))
+        self.assertNotEqual(os.stat(app).st_ctime_ns, st.st_ctime_ns)
+        self.scan([apps_dir], sig)
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(accessories.signature_unchanged(m))
+
+    def test_nested_file_change_blocks_job_and_forces_recheck(self):
+        """核过以后改包里别的文件（Python 配件的 .py）：那几个文件的键不变，但起空闲任务之前看整个包，不起，忘掉结果，下一轮重核"""
+        from luoke_core import jobs as jobsmod
+        apps_dir, _ = self.dirs()
+        app = self.write_app(apps_dir, "假配件.app", "luoke-fake", "ai.luoke.fake",
+                             jobs=[{"name": "learn", "command": ["-m", "x"]}])
+        py = os.path.join(app, "Contents", "Resources", "x.py")
+        with open(py, "w") as f:
+            f.write("print(1)\n")
+        calls = []
+        sig = accessories.Signatures(check=self.checker(calls=calls))
+        out, _r = self.scan([apps_dir], sig)
+        m = out["ai.luoke.fake"]
+        self.assertIsNotNone(m["_tree"])
+        self.assertTrue(accessories.signature_unchanged(m))
+        key = accessories.signature_key(app)
+        with open(py, "w") as f:
+            f.write("print(2)\n")
+        self.assertEqual(accessories.signature_key(app), key)       # 那几个文件没动
+        self.assertFalse(accessories.signature_unchanged(m))
+        spec = jobsmod.parse_jobs(m)[0]
+        state, logs = {"jobs": {}}, []
+        sched = jobsmod.IdleJobs.__new__(jobsmod.IdleJobs)
+        sched.state, sched.save_state, sched.log, sched.now = state, lambda: None, logs.append, time.time
+        sched.on_signature_changed = sig.forget
+        with unittest.mock.patch.object(jobsmod.subprocess, "Popen") as popen:
+            sched._launch(spec)
+        popen.assert_not_called()
+        self.assertEqual(state["jobs"][spec["key"]]["reason"], "launch_failed: changed")
+        out, _r = self.scan([apps_dir], sig)
+        self.assertEqual(len(calls), 2)                              # 忘掉了：重核
+        self.assertTrue(accessories.signature_unchanged(out["ai.luoke.fake"]))
+        with open(py + "c", "w") as f:                               # 加一个文件也算
+            f.write("x")
+        self.assertFalse(accessories.signature_unchanged(out["ai.luoke.fake"]))
+
+    def rejected_hub(self, apps_dir, im_dir, verdict=("team", "不是我们签的")):
+        from luoke_core import download
+        from luoke_core.hub import Hub
+        d = tempfile.mkdtemp()
+        with unittest.mock.patch.object(accessories, "DEFAULT_DIRS", [apps_dir, im_dir]), \
+                unittest.mock.patch.object(download, "check_app", return_value=verdict):
+            h = Hub(Recipe.load(RECIPE), d, d, lab=False, accessory_dirs=[], mem_gb=32, smoke=False)
+            h.signatures.worker and h.signatures.worker.join(10)
+            h.refresh_accessories()
+        return h
+
+    def test_uninstall_rejected_removes_only_the_app(self):
+        """核不过的配件也能卸：只删那个 .app。不按它的清单删数据、不跑它的命令（清单是谁写的说不准）；dry_run 照答，「卸载全部」不会停在它上面"""
+        from luoke_core import download
+        apps_dir, im_dir = self.dirs()
+        home = os.path.realpath(tempfile.mkdtemp())
+        data = os.path.join(home, ".luoke-fake")
+        os.makedirs(data)
+        app = self.write_app(apps_dir, "冒充.app", "luoke-fake", "ai.luoke.fake")
+        mp = os.path.join(app, accessories.MANIFEST_REL)
+        with open(mp, encoding="utf-8") as f:
+            m = json.load(f)
+        m.update({"data": ["~/.luoke-fake"], "commands": {"uninstall": ["-m", "x"]}})
+        with open(mp, "w", encoding="utf-8") as f:
+            json.dump(m, f)
+        h = self.rejected_hub(apps_dir, im_dir)
+        self.assertEqual([r["reason"] for r in h.rejected], ["team"])
+        with unittest.mock.patch.dict(os.environ, {"HOME": home}), \
+                unittest.mock.patch.object(accessories, "DEFAULT_DIRS", [apps_dir, im_dir]), \
+                unittest.mock.patch.object(download, "check_app", return_value=("team", "不是我们签的")), \
+                unittest.mock.patch.object(accessories, "run_command", side_effect=AssertionError("跑了它的命令")), \
+                unittest.mock.patch.object(accessories, "terminate_app_processes", return_value=0) as term, \
+                unittest.mock.patch.object(accessories.apps, "_ls", lambda flag, path: None):
+            plan = h.uninstall_request({"accessory": "luoke-fake", "dry_run": True})
+            self.assertEqual((plan["app"], plan["data"], plan["forget"], plan["rejected"], plan["removed"]), (app, [], None, "team", []))
+            self.assertTrue(os.path.isdir(app))
+            r = h.uninstall_request({"accessory": "luoke-fake", "data": True, "forget": True})
+            self.assertEqual((r["removed"], r["errors"]), ([app], []))
+            term.assert_called_once_with(app)
+            self.assertEqual(h.rejected, [])
+            with self.assertRaises(BadRequest) as cm:
+                h.uninstall_request({"accessory": "luoke-fake", "dry_run": True})
+            self.assertEqual(cm.exception.code, "unsupported")
+        self.assertFalse(os.path.exists(app))
+        self.assertTrue(os.path.isdir(data))                          # 它声明的数据不动
+
+    def test_uninstall_picks_the_exact_copy(self):
+        """同名的两份都核过、分不出（duplicate）：本体给了 app 就只删那一份；给的不是装着的那份就答 unsupported，不按名字卸到别的"""
+        from luoke_core import download
+        apps_dir, im_dir = self.dirs()
+        a = self.write_app(apps_dir, "甲.app", "luoke-y", "ai.luoke.y1")
+        b = self.write_app(apps_dir, "乙.app", "luoke-y", "ai.luoke.y2")
+        good = self.write_app(apps_dir, "丙.app", "luoke-z", "ai.luoke.z")
+        h = self.rejected_hub(apps_dir, im_dir, verdict=None)
+        self.assertEqual(sorted((r["path"], r["reason"]) for r in h.rejected), sorted([(a, "duplicate"), (b, "duplicate")]))
+        self.assertIn("ai.luoke.z", h.manifests)
+        with unittest.mock.patch.object(accessories, "DEFAULT_DIRS", [apps_dir, im_dir]), \
+                unittest.mock.patch.object(download, "check_app", return_value=None), \
+                unittest.mock.patch.object(accessories, "terminate_app_processes", return_value=0), \
+                unittest.mock.patch.object(accessories.apps, "_ls", lambda flag, path: None):
+            plan = h.uninstall_request({"accessory": "luoke-y", "app": b, "dry_run": True})
+            self.assertEqual((plan["app"], plan["apps"], plan["rejected"]), (b, [b], "duplicate"))
+            with self.assertRaises(BadRequest) as cm:
+                h.uninstall_request({"accessory": "luoke-z", "app": a, "dry_run": True})      # 名字是这个，路径却是别的一份
+            self.assertEqual(cm.exception.code, "unsupported")
+            self.assertEqual(h.uninstall_request({"accessory": "luoke-z", "app": good, "dry_run": True})["app"], good)
+            r = h.uninstall_request({"accessory": "luoke-y", "app": b})
+            self.assertEqual(r["removed"], [b])
+        self.assertTrue(os.path.isdir(a))
+        self.assertFalse(os.path.exists(b))
+        self.assertTrue(os.path.isdir(good))
+
+    def test_uninstall_waits_for_pending_signature_check(self):
+        """主控刚起来、正版配件的签名还在核：/uninstall 等核完再答，不答「没装」（本体的「卸载全部」会停在它上面）；等有上限"""
+        from luoke_core import download
+        from luoke_core.hub import Hub
+        apps_dir, im_dir = self.dirs()
+        app = self.write_app(apps_dir, "假配件.app", "luoke-fake", "ai.luoke.fake")
+        gate = threading.Event()
+
+        def check(path, bid):
+            gate.wait(10)
+            return None
+        d = tempfile.mkdtemp()
+        try:
+            with unittest.mock.patch.object(accessories, "DEFAULT_DIRS", [apps_dir, im_dir]), \
+                    unittest.mock.patch.object(download, "check_app", side_effect=check):
+                h = Hub(Recipe.load(RECIPE), d, d, lab=False, accessory_dirs=[], mem_gb=32, smoke=False)
+                self.assertEqual((h.manifests, h.rejected), ({}, []))         # 还在核
+                self.assertTrue(h.signatures.busy())
+                h.UNINSTALL_WAIT = 0.3                                         # 一直核不完：等到上限照旧答「没装」
+                t0 = time.time()
+                with self.assertRaises(BadRequest) as cm:
+                    h.uninstall_request({"accessory": "luoke-fake", "dry_run": True})
+                self.assertEqual(cm.exception.code, "unsupported")
+                self.assertLess(time.time() - t0, 5)
+                h.UNINSTALL_WAIT = 10
+                threading.Timer(0.3, gate.set).start()
+                plan = h.uninstall_request({"accessory": "luoke-fake", "dry_run": True})
+                self.assertEqual((plan["app"], plan["dry_run"]), (app, True))
+                self.assertIn("ai.luoke.fake", h.manifests)
+                self.assertFalse(h.signatures.busy())
+                t0 = time.time()                                                # 没在核的：不等，照旧答「没装」
+                with self.assertRaises(BadRequest) as cm:
+                    h.uninstall_request({"accessory": "luoke-nothing", "dry_run": True})
+                self.assertEqual(cm.exception.code, "unsupported")
+                self.assertLess(time.time() - t0, 1)
+        finally:
+            gate.set()
+        with open(os.path.join(d, "logs", "hub.log"), encoding="utf-8") as f:
+            self.assertIn("uninstall luoke-fake: waiting for signature checks", f.read())
+
+    def test_run_command_refuses_changed_bundle(self):
+        """清单里的命令（卸载时的收尾命令）跑之前也看整个包：核过以后包里有文件变过就不跑，卸载照常、记进 errors"""
+        apps_dir, _ = self.dirs()
+        home = os.path.realpath(tempfile.mkdtemp())
+        data = os.path.join(home, ".luoke-fake")
+        os.makedirs(data)
+        app = self.write_app(apps_dir, "假配件.app", "luoke-fake", "ai.luoke.fake")
+        mp = os.path.join(app, accessories.MANIFEST_REL)
+        with open(mp, encoding="utf-8") as f:
+            m = json.load(f)
+        m.update({"data": ["~/.luoke-fake"], "commands": {"uninstall": ["-m", "x"]}})
+        with open(mp, "w", encoding="utf-8") as f:
+            json.dump(m, f)
+        py = os.path.join(app, "Contents", "Resources", "x.py")
+        with open(py, "w") as f:
+            f.write("print(1)\n")
+        out, _r = self.scan([apps_dir], accessories.Signatures(check=self.checker()))
+        ok = subprocess.CompletedProcess([], 0, "", "")
+        with unittest.mock.patch.object(accessories.subprocess, "run", return_value=ok) as run:
+            ran = lambda: [c for c in run.call_args_list if c.args and str(c.args[0][0]).startswith(app)]    # 跑的是包里的 Python
+            accessories.run_command(out["ai.luoke.fake"], "uninstall", {})
+            self.assertEqual(len(ran()), 1)                                      # 没变：照跑
+            with open(py, "w") as f:
+                f.write("print(2)\n")
+            with self.assertRaises(OSError):
+                accessories.run_command(out["ai.luoke.fake"], "uninstall", {})
+            self.assertEqual(len(ran()), 1)
+            with unittest.mock.patch.dict(os.environ, {"HOME": home}), \
+                    unittest.mock.patch.object(accessories, "terminate_app_processes", return_value=0), \
+                    unittest.mock.patch.object(accessories.apps, "_ls", lambda flag, path: None):
+                r = accessories.uninstall(out, "luoke-fake", data=True)
+            self.assertEqual(len(ran()), 1)                                      # 卸载时的收尾命令也没跑
+        self.assertIsNone(r["cleanup"])
+        self.assertTrue(any("变过" in e for e in r["errors"]), r["errors"])
+        self.assertEqual(sorted(r["removed"]), sorted([data, app]))             # 其余照常：数据、.app 都删了
+        self.assertFalse(os.path.exists(app))
+
+    def test_upgrade_finds_the_old_copy_among_rejected(self):
+        """升级时旧版核不过：manifests 里没有它，从 rejected 里找旧路径（先按 bundle id，再按名字），螺壳里带的让位副本不算"""
+        apps_dir, im_dir = self.dirs()
+        h = self.rejected_hub(apps_dir, im_dir)
+        h.rejected = [{"path": "/x/旧记忆.app", "bundle_id": "ai.luoke.memory", "accessory": "luoke-mem", "type": "app", "reason": "bundled"},
+                      {"path": "/x/别名.app", "bundle_id": "ai.luoke.other", "accessory": "luoke-fake", "type": "app", "reason": "team"},
+                      {"path": "/x/冒充.app", "bundle_id": "ai.luoke.fake", "accessory": "luoke-fake2", "type": "app", "reason": "unsigned"}]
+        self.assertEqual(h._rejected_copy({"bundle_id": "ai.luoke.fake", "accessory": "luoke-fake"}, "luoke-fake")["_app"], "/x/冒充.app")
+        self.assertEqual(h._rejected_copy({"bundle_id": "ai.luoke.none", "accessory": "luoke-fake"}, "luoke-fake")["_app"], "/x/别名.app")
+        self.assertIsNone(h._rejected_copy({"bundle_id": "ai.luoke.memory", "accessory": "luoke-mem"}, "luoke-mem"))
+
+    # ---- 名字的规矩 ----------------------------------------------------------------------------------
+    def test_reserved_names(self):
+        """luoke-core 和螺壳里带的应用的名字，单独安装的不能用；收进螺壳以前的同 bundle id 旧副本只是让位，不算核不过"""
+        apps_dir, _ = self.dirs()
+        hub = tempfile.mkdtemp()
+        os.makedirs(os.path.dirname(os.path.join(hub, accessories.BUNDLED_MEMORY_REL)))
+        with open(os.path.join(hub, accessories.BUNDLED_MEMORY_REL), "w") as f:
+            json.dump({"contract": 1, "accessory": "luoke-mem", "bundle_id": accessories.MEMORY_BUNDLE_ID, "version": "1"}, f)
+        self.write_app(apps_dir, "主控.app", "luoke-core", "ai.luoke.evil")
+        self.write_app(apps_dir, "记忆冒充.app", "luoke-mem", "ai.luoke.evil2")
+        self.write_app(apps_dir, "螺壳记忆.app", "luoke-mem", accessories.MEMORY_BUNDLE_ID)
+        calls = []
+        out, rejected = self.scan([apps_dir], accessories.Signatures(check=self.checker(calls=calls)), hub=hub)
+        self.assertEqual(set(out), {accessories.MEMORY_BUNDLE_ID})
+        self.assertTrue(out[accessories.MEMORY_BUNDLE_ID].get("_bundled"))
+        self.assertEqual(sorted((r["bundle_id"], r["reason"]) for r in rejected),
+                         [("ai.luoke.evil", "reserved"), ("ai.luoke.evil2", "reserved"), (accessories.MEMORY_BUNDLE_ID, "bundled")])
+        self.assertEqual(calls, [])         # 先按名字挡，不白核签名；让位的旧副本也记下（日志里看得到），但不算核不过
+
+    def test_duplicate_names(self):
+        """同名的两份都核过：取这一类型该在的目录里那份；分不出就都不收"""
+        apps_dir, im_dir = self.dirs()
+        keep = self.write_app(im_dir, "螺壳输入法.app", "luoke-ime", self.IME, type_="input-method")
+        stale = self.write_app(apps_dir, "螺壳输入法.app", "luoke-ime", self.IME, type_="input-method")
+        a = self.write_app(apps_dir, "甲.app", "luoke-x", "ai.luoke.x1")
+        b = self.write_app(im_dir, "乙.app", "luoke-x", "ai.luoke.x2", type_="input-method")
+        c = self.write_app(apps_dir, "丙.app", "luoke-y", "ai.luoke.y1")
+        d = self.write_app(apps_dir, "丁.app", "luoke-y", "ai.luoke.y2")
+        out, rejected = self.scan([apps_dir, im_dir], accessories.Signatures(check=self.checker()))
+        self.assertEqual(out[self.IME]["_app"], keep)
+        self.assertNotIn("ai.luoke.x2", out)            # 自称输入法却和应用同名：两份都在各自该在的目录，分不出
+        self.assertEqual(set(out), {self.IME})
+        self.assertEqual(sorted(r["path"] for r in rejected if r["reason"] == "duplicate"), sorted([stale, a, b, c, d]))
+
+    # ---- 不认环境变量；开发版的本机放行名单 -------------------------------------------------------------
+    def test_allow_unsigned_env_is_never_honoured(self):
+        """H3：正式版不认开发用的变量。LUOKE_ALLOW_UNSIGNED 设了也挡不住核签名，代码里也不再有它"""
+        from luoke_core import download, hub as hubmod, jobs as jobsmod
+        apps_dir, _ = self.dirs()
+        app = self.write_app(apps_dir, "假配件.app", "luoke-fake", "ai.luoke.fake")
+        with unittest.mock.patch.dict(os.environ, {"LUOKE_ALLOW_UNSIGNED": "1"}):
+            self.assertIsNotNone(download.check_app(app, "ai.luoke.fake"))
+            with self.assertRaises(download.DownloadError):
+                download.verify_app(app, "ai.luoke.fake")
+            out, rejected = self.scan([apps_dir], accessories.Signatures())
+        self.assertEqual(out, {})
+        self.assertEqual(rejected[0]["reason"], "unsigned")
+        for mod in (download, accessories, hubmod, jobsmod):
+            self.assertNotIn("LUOKE_ALLOW_UNSIGNED", inspect.getsource(mod), mod.__name__)
+
+    def fake_hub_app(self, bundle_id):
+        app = os.path.join(tempfile.mkdtemp(), "螺壳.app")
+        os.makedirs(os.path.join(app, "Contents"))
+        with open(os.path.join(app, "Contents", "Info.plist"), "wb") as f:
+            plistlib.dump({"CFBundleIdentifier": bundle_id}, f)
+        return app
+
+    def test_dev_build_is_read_from_own_bundle_not_env(self):
+        self.assertTrue(accessories.dev_build(self.fake_hub_app("ai.luoke.core.dev.lab")))
+        self.assertTrue(accessories.dev_build(self.fake_hub_app("ai.luoke.core.dev")))
+        self.assertTrue(accessories.dev_build(self.fake_hub_app("ai.luoke.core.lab")))
+        self.assertFalse(accessories.dev_build(self.fake_hub_app("ai.luoke.core")))
+        with unittest.mock.patch.dict(os.environ, {"LUOKE_HUB_APP": self.fake_hub_app("ai.luoke.core.dev.lab")}):
+            self.assertFalse(accessories.dev_build())       # 测试的 Python 不在 .app 里：环境变量指过去也不算开发版
+
+    def test_hub_checks_signatures_unless_plain_lab(self):
+        from luoke_core.hub import Hub
+        for lab, real, want in ((False, False, True), (True, True, True), (True, False, False)):
+            d = tempfile.mkdtemp()
+            with unittest.mock.patch.object(accessories, "DEFAULT_DIRS", []):
+                h = Hub(Recipe.load(RECIPE), d, d, lab=lab, accessory_dirs=[], mem_gb=32, smoke=False, real_data=real)
+            with self.subTest(lab=lab, real_data=real):
+                self.assertEqual(h.signatures is not None, want)
+                if h.signatures:
+                    self.assertIsNone(h.signatures.dev_allow)      # 测试的 Python 不在开发版的 .app 里
+
+    def test_hub_hides_unverified_and_reports_rejected(self):
+        """正式版主控：核不过的不进 manifests、空闲任务不起、名字不认，/status 给本体看 accessories_rejected"""
+        from luoke_core import download
+        from luoke_core.hub import Hub
+        apps_dir, im_dir = self.dirs()
+        self.write_app(apps_dir, "冒充.app", "luoke-fake", "ai.luoke.fake", jobs=[{"name": "learn", "command": ["-m", "x"]}])
+        d = tempfile.mkdtemp()
+        with unittest.mock.patch.object(accessories, "DEFAULT_DIRS", [apps_dir, im_dir]), \
+                unittest.mock.patch.object(download, "check_app", return_value=("team", "不是我们签的")):
+            h = Hub(Recipe.load(RECIPE), d, d, lab=False, accessory_dirs=[], mem_gb=32, smoke=False)
+            self.assertEqual(h.manifests, {})                 # 后台核完之前也不列出
+            h.signatures.worker and h.signatures.worker.join(10)
+            h.manifests = h.scan_accessories()
+        self.assertNotIn("ai.luoke.fake", h.manifests)
+        self.assertEqual([(r["accessory"], r["reason"]) for r in h.rejected], [("luoke-fake", "team")])
+        self.assertFalse(h.version_accepted("luoke-fake", "1"))
+        h.jobs.tick(h.enabled_manifests())
+        self.assertIsNone(h.jobs.status()["running"])
+        with open(os.path.join(d, "logs", "hub.log"), encoding="utf-8") as f:
+            self.assertIn("reason=team", f.read())
+
+    def test_background_check_then_rescan(self):
+        apps_dir, _ = self.dirs()
+        self.write_app(apps_dir, "假配件.app", "luoke-fake", "ai.luoke.fake")
+        gate, done, calls = threading.Event(), threading.Event(), []
+
+        def check(app, bid):
+            calls.append(app)
+            gate.wait(10)
+            return None
+        sig = accessories.Signatures(check=check, background=True, on_change=done.set)
+        for _ in range(3):
+            out, rejected = self.scan([apps_dir], sig)
+            self.assertEqual((out, rejected), ({}, []))      # 还在核：不列出，也不算核不过
+        gate.set()
+        self.assertTrue(done.wait(10))
+        out, _r = self.scan([apps_dir], sig)
+        self.assertIn("ai.luoke.fake", out)
+        self.assertEqual(len(calls), 1)                      # 核的时候又扫了几次，不重复排队
+
+    def test_startup_scan_does_not_overwrite_background_result(self):
+        """启动那次扫描还没写回 manifests 时后台已经核完、重扫过：启动那次的旧结果不能盖掉它（不然核过的配件要等 60 秒）"""
+        from luoke_core import download
+        from luoke_core.hub import Hub
+        apps_dir, im_dir = self.dirs()
+        self.write_app(apps_dir, "假配件.app", "luoke-fake", "ai.luoke.fake")
+        real_installed, calls, later_done = accessories.installed, [], threading.Event()
+
+        def installed(*a, **kw):
+            calls.append(1)
+            first = len(calls) == 1
+            out = real_installed(*a, **kw)
+            if first:       # 启动那次：拿到"还在核"的结果后，等后台核完、重扫（没有锁时它会先写回），再写回自己的旧结果
+                sig = kw["signatures"]
+                for _ in range(500):
+                    if sig.done:
+                        break
+                    time.sleep(0.01)
+                later_done.wait(1)
+            else:
+                later_done.set()
+            return out
+        d = tempfile.mkdtemp()
+        with unittest.mock.patch.object(accessories, "DEFAULT_DIRS", [apps_dir, im_dir]), \
+                unittest.mock.patch.object(accessories, "installed", installed), \
+                unittest.mock.patch.object(download, "check_app", return_value=None):
+            h = Hub(Recipe.load(RECIPE), d, d, lab=False, accessory_dirs=[], mem_gb=32, smoke=False)
+            self.assertTrue(later_done.wait(10))
+            worker = h.signatures.worker
+            worker and worker.join(10)
+        self.assertIn("ai.luoke.fake", h.manifests)          # 没再手动扫：后台核完那次重扫的结果留着
+        self.assertTrue(h.version_accepted("luoke-fake", "1"))
+
+    # ---- 真跑 codesign：ad-hoc 签的包，不需要证书 --------------------------------------------------------
+    def adhoc_app(self, d):
+        app = self.write_app(d, "假配件.app", "luoke-fake", "ai.luoke.fake")
+        shutil.copy("/usr/bin/true", os.path.join(app, "Contents", "MacOS", "main"))
+        r = subprocess.run(["/usr/bin/codesign", "-s", "-", "-f", "--deep", app], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return app
+
+    @unittest.skipUnless(sys.platform == "darwin", "codesign 只在 macOS 上有")
+    def test_real_codesign_adhoc_fixture(self):
+        """签名完整但不是我们的 Team：team；改了它的清单：签名坏了，unsigned"""
+        from luoke_core import download
+        apps_dir, _ = self.dirs()
+        app = self.adhoc_app(apps_dir)
+        self.assertEqual(download.check_app(app, "ai.luoke.fake")[0], "team")
+        sig = accessories.Signatures()
+        out, rejected = self.scan([apps_dir], sig)
+        self.assertEqual(out, {})
+        self.assertEqual(rejected[0]["reason"], "team")
+        mp = os.path.join(app, accessories.MANIFEST_REL)
+        with open(mp, "a", encoding="utf-8") as f:
+            f.write(" ")
+        self.assertEqual(download.check_app(app, "ai.luoke.fake")[0], "unsigned")
+        out, rejected = self.scan([apps_dir], sig)
+        self.assertEqual(out, {})
+        self.assertEqual(rejected[0]["reason"], "unsigned")
+
+    @unittest.skipUnless(sys.platform == "darwin", "codesign 只在 macOS 上有")
+    def test_real_codesign_dev_allow_list(self):
+        """开发版：cdhash 记在环境目录的名单里的本机构建放行；不在名单里、正式版（没有 dev_allow）、改坏了的都不放行"""
+        from luoke_core import download
+        apps_dir, _ = self.dirs()
+        app = self.adhoc_app(apps_dir)
+        env = tempfile.mkdtemp()
+        cd = download.signing_info(app).get("CDHash")
+        self.assertTrue(cd)
+        allow = lambda a, bid: accessories.dev_allowed(a, bid, env)     # noqa: E731
+        self.assertFalse(accessories.dev_allowed(app, "ai.luoke.fake", env))         # 没有名单
+        with open(os.path.join(env, accessories.DEV_ALLOW_FILE), "w") as f:
+            f.write("# 本机构建\n" + cd.upper() + "\n")
+        self.assertTrue(accessories.dev_allowed(app, "ai.luoke.fake", env))
+        self.assertFalse(accessories.dev_allowed(app, "ai.luoke.other", env))        # bundle id 和清单不符
+        out, _r = self.scan([apps_dir], accessories.Signatures(dev_allow=allow))
+        self.assertIn("ai.luoke.fake", out)
+        out, rejected = self.scan([apps_dir], accessories.Signatures())              # 正式版：名单在也不读
+        self.assertEqual(out, {})
+        self.assertEqual(rejected[0]["reason"], "team")
+        with open(os.path.join(app, accessories.MANIFEST_REL), "a", encoding="utf-8") as f:
+            f.write(" ")
+        self.assertFalse(accessories.dev_allowed(app, "ai.luoke.fake", env))         # 签名坏了：cdhash 没变也不放行

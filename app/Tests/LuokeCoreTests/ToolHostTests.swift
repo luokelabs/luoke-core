@@ -428,6 +428,27 @@ final class ToolHostTests: XCTestCase {
         p.stop()
     }
 
+    /// replace 不等旧的退出就回来；旧的不理 SIGTERM，宽限期过了在后台被杀，然后起新的，拿新环境
+    func testHelperReplaceDoesNotWaitOnTheCaller() throws {
+        let ran = dir.appendingPathComponent("ran")
+        let tool = try script("stubborn", "trap '' TERM; echo \"$FROM\" >> '\(ran.path)'; while :; do sleep 1; done")
+        var from = "one"
+        let p = HelperProcess(program: tool, arguments: [], environment: ["FROM": from, "PATH": "/usr/bin:/bin"], logFile: dir.appendingPathComponent("logs/x.log"))
+        p.options.graceSeconds = 1
+        p.onMessage = { _ in }                   // 走 Process 那条路（邮件助手就是）
+        p.start()
+        XCTAssertTrue(wait { (try? String(contentsOf: ran, encoding: .utf8)) == "one\n" })
+        from = "two"
+        _ = p.environmentChanged()
+        let began = Date()
+        p.replace()
+        p.replace()                              // 连着点两下只换一次
+        XCTAssertLessThan(Date().timeIntervalSince(began), 0.5)
+        XCTAssertTrue(wait { (try? String(contentsOf: ran, encoding: .utf8)) == "one\ntwo\n" })
+        XCTAssertTrue(wait { p.isRunning })
+        p.stop()
+    }
+
     /// 环境改完才起的进程已经是新的：这时轮到的 restart 不用再换，换了等着的活会转给要被杀的进程
     func testHelperRestartLeavesASpawnThatHasTheNewEnvironment() throws {
         let tool = try script("resident", "exec sleep 30")
@@ -1085,7 +1106,7 @@ final class ToolHostTests: XCTestCase {
         XCTAssertEqual(lines.first, "update --this-mac")
         XCTAssertEqual(lines.last, "/")
         let names = Set(lines.dropFirst().dropLast().compactMap { $0.split(separator: "=").first.map(String.init) })
-        XCTAssertTrue(names.isSubset(of: ["HOME", "TMPDIR", "PATH", "LANG", "LUOKE_HUB_SOCKET", "PWD", "SHLVL", "_"]), "\(names)")
+        XCTAssertTrue(names.isSubset(of: ["HOME", "TMPDIR", "PATH", "LANG", "LUOKE_LANG", "LUOKE_HUB_SOCKET", "PWD", "SHLVL", "_"]), "\(names)")
         XCTAssertFalse(names.contains("LUOKE_HOST_FD"))          // 空闲任务不提权
     }
 

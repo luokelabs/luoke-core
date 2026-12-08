@@ -1,6 +1,6 @@
 // 应用管理（早会 #13，负责人：螺壳和应用解耦、各自单独升级，螺壳里一个应用列表页来装、升级、卸载）：菜单「应用」打开。
 // 每个应用一行：没装的「安装」（走加装流程），发布清单里有比已装更新的「升级」（只换这一个应用），已装的还能换回上一版、卸载。
-// 螺壳本身只在「检查更新」里升级；可装的版本就是这一版螺壳的发布清单里那个（评测过的那个），换下来的旧版靠验证记录照常能用。
+// 螺壳本身只在「检查更新」里升级；可装的版本就是这一版螺壳的发布清单里那个（评测过的那个），换下来的旧版照常能用（主控不核配件版本）。
 import AppKit
 import SwiftUI
 
@@ -91,6 +91,11 @@ final class AppsModel: ObservableObject {
         var actions: [String]? = nil // 会代你做（清单里会改东西的动作）：同上
         var data: [String] = []      // 数据放在哪（清单 data）：同上
         var minTier: String? = nil   // 从哪一档起能用：配方里它的任务开着的最低一档
+        var rejected: String? = nil  // 装着一份，但螺壳不认它（不拉起、不给它任务），当没装：Manifest.problem 的原因
+        /// 签名核不过：「重新安装」换掉
+        var badSignature: Bool { rejected != nil && !duplicate }
+        /// 同一个应用装了两份、分不出用哪份：签名是对的，重新安装解不开，只能卸载
+        var duplicate: Bool { rejected == "duplicate" }
         var canUpdate: Bool {
             guard let cur = installed, let new = latest else { return false }
             return unavailable == nil && new.compare(cur, options: .numeric) == .orderedDescending && !AccessoryRollback.skipped(id, new)
@@ -130,22 +135,26 @@ final class AppsModel: ObservableObject {
     func load() {
         if FirstRunModel.previewing { return }
         // 旧的「螺壳 agent.app」已并进螺壳：还装着也不列（卸载螺壳时照旧列出来删）
-        let installed = Accessories.installed(includeDisabled: true).filter { $0.bundleID != Accessories.memoryBundleID && !Accessories.retired($0) }
+        // 不认的也列出来（installed 只给认的、或者不认但同名没有认的那份）：当没装，标「签名不对」或「装了两份」
+        let installed = Accessories.installed(includeDisabled: true, includeRejected: true).filter { $0.bundleID != Accessories.memoryBundleID && !Accessories.retired($0) }
         let items = Manifests.items(), recipe = Manifests.recipe()
         var out: [Row] = []
         for a in Manifests.accessories() where a.type != "component" && !installed.contains(where: { $0.accessory == a.id && $0.bundled }) {   // 本体里带的走下面
-            let cur = installed.first { $0.accessory == a.id }
+            let found = installed.first { $0.accessory == a.id }
+            let cur = found?.problem == nil ? found : nil
             let unavailable: String? = Manifests.macOSSatisfies(a.minMacOS) ? nil
                 : "需要 macOS \(a.minMacOS ?? "") 或更新；这台 Mac 是 \(ProcessInfo.processInfo.operatingSystemVersion.majorVersion)"
             var row = Row(id: a.id, name: a.name, type: a.type, installed: cur?.version, latest: a.version, size: a.size, unavailable: unavailable)
+            row.rejected = cur == nil ? found?.problem : nil
             Self.describe(&row, manifest: cur.flatMap(Self.manifest), item: items[a.id], recipe: recipe)
             out.append(row)
         }
         for m in installed where !out.contains(where: { $0.id == m.accessory }) {   // 清单里没有的（开发版没有清单）：只列出来
-            var row = Row(id: m.accessory, name: m.name, type: m.type, installed: m.version, latest: nil, size: 0, unavailable: nil,
-                          bundled: m.bundled,
+            var row = Row(id: m.accessory, name: m.name, type: m.type, installed: m.problem == nil ? m.version : nil, latest: nil, size: 0,
+                          unavailable: nil, bundled: m.bundled,
                           disabled: m.bundled && BundledApps.named(m.accessory)?.enabled == false)
-            Self.describe(&row, manifest: Self.manifest(m), item: nil, recipe: recipe)
+            row.rejected = m.problem
+            Self.describe(&row, manifest: m.problem == nil ? Self.manifest(m) : nil, item: nil, recipe: recipe)
             out.append(row)
         }
         rows = out
@@ -491,6 +500,8 @@ private struct AppTile: View {
         } else if r.installed == nil {
             if let why = r.unavailable {
                 Text(why).font(.system(size: 12)).foregroundStyle(Color.lkMuted).fixedSize(horizontal: false, vertical: true)
+            } else if r.rejected != nil {
+                Text(r.duplicate ? AppsSnapshot.duplicate : AppsSnapshot.badSignature).font(.system(size: 12, weight: .medium)).foregroundStyle(Color.lkDangerText)
             } else {
                 LKFlow(spacing: 6, lineSpacing: 6) {
                     if r.size > 0 { AppFact(icon: "hard-drive", text: Diagnostics.humanSize(r.size)) }
@@ -515,11 +526,14 @@ private struct AppActions: View {
         HStack(spacing: 6) {
             if m.step(r) != nil {
                 ProgressView().controlSize(.small)
+            } else if r.duplicate {
+                more
             } else if r.installed == nil {
                 Button { m.install(r) } label: {
-                    HStack(spacing: 8) { LKIcon("circle-arrow-down", size: 14); Text("安装") }
+                    HStack(spacing: 8) { LKIcon("circle-arrow-down", size: 14); Text(r.badSignature ? "重新安装" : "安装") }
                 }
-                .buttonStyle(AppsButton()).disabled(r.unavailable != nil || m.busy)
+                .buttonStyle(AppsButton()).disabled(r.unavailable != nil || m.busy || (r.badSignature && r.latest == nil))
+                if r.badSignature { more }
             } else if r.disabled {
                 Button("开启") { m.enable(r) }.buttonStyle(AppsButton()).disabled(m.busy)
                 more
@@ -536,7 +550,7 @@ private struct AppActions: View {
 
     private var more: some View {
         Menu {
-            if r.type == "input-method" { Button("重新启动") { m.restartInputMethod(r) } }
+            if r.type == "input-method" && r.rejected == nil { Button("重新启动") { m.restartInputMethod(r) } }
             if let c = m.previous[r.id] { Button("回到上一版本（\(c["previous"] as? String ?? "")）") { m.rollback(r) } }
             if r.bundled {
                 if !r.disabled { Button("停用") { m.disable(r) } }

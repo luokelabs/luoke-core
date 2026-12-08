@@ -5,6 +5,7 @@
 #   tools/dev_app.sh --open      不重打，起上次打好的那份
 #   tools/dev_app.sh --stop      停掉开发版（按它的 bundle id 找到的 PID），再打开本机装着的螺壳
 #   tools/dev_app.sh --status    看它在不在跑、环境目录和 socket
+#   tools/dev_app.sh --allow-local <配件.app>   本机自己编的配件（没有 Developer ID 签名）也让开发版认，按 cdhash 记
 # 本机只有一个开发版（负责人 11-23 定：系统设置里最多一个正式版、一个开发版）：哪个分支、哪个会话起，都是同一个身份，
 # bundle id ai.luoke.core.dev.lab，包名「螺壳（dev）」，包放在 ~/Codes/luoke/luoke-core/app/build-dev.noindex。不再按名字各起一份。
 # 环境目录就是装着的螺壳的 ~/Library/Application Support/luoke-core（socket 在 run/hub.sock、日志、模型、引擎），输入法这些照样找得到主控。
@@ -22,7 +23,7 @@ set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
 # 以前的写法 `dev_app.sh <名字> [动作]`：名字不再用，照样起这一个开发版
 case "${1:-}" in
-  -h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  -h|--help) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
   ""|-*) ;;
   *) echo "名字（$1）不再用：本机只有一个开发版「螺壳（dev）」" >&2; shift ;;
 esac
@@ -112,8 +113,20 @@ case "$action" in
     echo "环境目录：$env_dir"
     echo "socket：$env_dir/run/hub.sock"
     exit 0 ;;
+  --allow-local)
+    # 本机自己编的配件（输入法等，ad-hoc 或 Apple Development 签的）要连开发版：按它现在的 cdhash 记进环境目录的放行名单。
+    # 只有开发版、实验室构建的主控读这份名单，正式版不读；重编以后 cdhash 变了，要再放行一次
+    target=${2:-}
+    [ -d "$target" ] || { echo "用法：tools/dev_app.sh --allow-local <本机编的配件 .app>" >&2; exit 2; }
+    cd=$(/usr/bin/codesign -dvvv "$target" 2>&1 | sed -n 's/^CDHash=//p' | head -n 1 | tr 'A-F' 'a-f')
+    [ -n "$cd" ] || { echo "$target 没有签名，先 codesign -s - 签一下" >&2; exit 1; }
+    mkdir -p "$env_dir"
+    f="$env_dir/dev-allow-local.txt"
+    grep -qx "$cd" "$f" 2>/dev/null || echo "$cd" >> "$f"
+    echo "开发版放行 $target（cdhash $cd）"
+    exit 0 ;;
   run|--build|--open) ;;
-  *) echo "不认得：$action（--build、--open、--stop、--status）" >&2; exit 2 ;;
+  *) echo "不认得：$action（--build、--open、--stop、--status、--allow-local）" >&2; exit 2 ;;
 esac
 
 if [ "$action" != --open ]; then

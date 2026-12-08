@@ -28,6 +28,7 @@ enum Memory {
         var env = ["PATH": "/usr/bin:/bin", "HOME": NSHomeDirectory(), "PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1",
                    "LUOKE_HUB_SOCKET": AppInfo.socketPath]
         if let lh = ProcessInfo.processInfo.environment["LUOKE_HOME"] { env["LUOKE_HOME"] = lh }
+        UILanguage.add(to: &env)
         p.environment = env
         p.currentDirectoryURL = URL(fileURLWithPath: "/")
         p.standardInput = FileHandle.nullDevice

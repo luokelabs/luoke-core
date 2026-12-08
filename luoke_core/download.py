@@ -250,39 +250,76 @@ def explain(name: str, err) -> str:
 
 TEAM_ID = "NJQ5W3T9K5"     # 螺壳实验室的 Developer ID（主控、配件、重签过的引擎包都是它签的）
 
+# 能写进签名要求的 bundle id：只有字母、数字、点、横线。清单是配件自己写的，带引号的话能往要求里拼出别的条件
+BUNDLE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*")
 
-def verify_app(app: str, bundle_id: Optional[str] = None) -> None:
-    """装之前核签名（审查 2026-10-17：之前只看文件名和清单）：codesign 完整校验、Team ID 是我们的、Info.plist 的 bundle id 对、
-    公证票据钉在包上、codesign 认它公证过（notarized，不用 xcrun）。LUOKE_ALLOW_UNSIGNED=1 时跳过（只给单元测试和实验室构建用）。"""
-    if os.environ.get("LUOKE_ALLOW_UNSIGNED") == "1":
-        return
-    r = subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", app], capture_output=True, text=True)
+
+def app_requirement(bundle_id: Optional[str] = None) -> str:
+    """单独安装的配件和下载装的包都核这一条：苹果的证书链、我们的 Team ID、Developer ID（中间证书和叶子证书的标记，Apple Development
+    签的不算）、标识就是清单的 bundle id、公证过。本体扫配件（Swift）用逐字同一条，两边各有测试钉住这个字符串。
+    bundle_id 是 None 时不限标识（引擎包）。不加 --check-notarization 时 codesign 不上网，认钉在包上的票据，离线也能核"""
+    if bundle_id is not None and not BUNDLE_ID_RE.fullmatch(bundle_id):
+        raise ValueError(f"bundle id 只能有字母、数字、点和横线：{bundle_id!r}")
+    return ("anchor apple generic" + (f' and identifier "{bundle_id}"' if bundle_id else "")
+            + f' and certificate leaf[subject.OU] = "{TEAM_ID}"'
+            + " and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13]"
+            + " and notarized")
+
+
+def signing_info(app: str) -> dict:
+    """codesign -dvvv 读出的签名信息（Identifier、TeamIdentifier、CDHash 等，只读签名、不校验）；读不到（没签名）是空的"""
+    try:
+        r = subprocess.run(["/usr/bin/codesign", "-dvvv", app], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return {}
     if r.returncode != 0:
-        raise DownloadError(f"{os.path.basename(app)} 签名校验不过：{(r.stderr or '').strip()[:200]}")
-    info = subprocess.run(["/usr/bin/codesign", "-dv", app], capture_output=True, text=True).stderr or ""
-    team = next((l.split("=", 1)[1].strip() for l in info.splitlines() if l.startswith("TeamIdentifier=")), None)
-    if team != TEAM_ID:
-        raise DownloadError(f"{os.path.basename(app)} 不是螺壳实验室签的（Team {team}）")
+        return {}
+    return {k: v.strip() for k, _, v in (l.partition("=") for l in (r.stderr or "").splitlines()) if _ and k and " " not in k}
+
+
+def _codesign_verify(app: str, requirement: Optional[str] = None) -> subprocess.CompletedProcess:
+    cmd = ["/usr/bin/codesign", "--verify", "--deep", "--strict"] + (["-R=" + requirement] if requirement else []) + [app]
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    except (OSError, subprocess.SubprocessError) as e:
+        return subprocess.CompletedProcess(cmd, 1, "", str(e))
+
+
+def check_app(app: str, bundle_id: Optional[str] = None) -> Optional[tuple]:
+    """只核、不装：过了是 None，不过是 (原因类别, 给人看的一句)。装之前（verify_app）和扫到单独安装的配件时（accessories）都用它。
+    原因类别：unsigned（没签名或签名坏了：装好以后被改过）、team（不是螺壳实验室的 Developer ID 签的）、identifier（签名标识或
+    Info.plist 的 bundle id 和清单不符）、notarized（没公证、票据没钉在包上）。
+    不认任何环境变量：正式版里没有跳过它的办法。只用 /usr/bin/codesign，不用 xcrun（没装命令行工具的 Mac 上它是个壳，会弹安装框）"""
+    name = os.path.basename(app.rstrip("/"))
+    if bundle_id is not None and not BUNDLE_ID_RE.fullmatch(bundle_id):
+        return ("identifier", f"{name} 的 bundle id 不合规矩")
+    if _codesign_verify(app, app_requirement(bundle_id)).returncode != 0:
+        info = signing_info(app)
+        if not info:
+            return ("unsigned", f"{name} 没有签名")
+        r = _codesign_verify(app)       # 签名坏了（装好以后被改过）先说这个，不管是谁签的
+        if r.returncode != 0:
+            return ("unsigned", f"{name} 签名校验不过：{(r.stderr or '').strip()[:200]}")
+        if info.get("TeamIdentifier") != TEAM_ID:
+            return ("team", f"{name} 不是螺壳实验室签的（Team {info.get('TeamIdentifier')}）")
+        if bundle_id and info.get("Identifier") != bundle_id:
+            return ("identifier", f"{name} 的签名标识是 {info.get('Identifier')}，不是 {bundle_id}")
+        return ("notarized", f"{name} 没有公证票据，或不是 Developer ID 签的")
     if bundle_id:
         bid = (apps.read_plist(os.path.join(app, "Contents", "Info.plist")) or {}).get("CFBundleIdentifier")
         if bid != bundle_id:
-            raise DownloadError(f"{os.path.basename(app)} 的 bundle id 是 {bid}，不是 {bundle_id}")
-    if not stapled_ticket(app) or not notarized(app):
-        raise DownloadError(f"{os.path.basename(app)} 没有公证票据")
+            return ("identifier", f"{name} 的 bundle id 是 {bid}，不是 {bundle_id}")
+    if not stapled_ticket(app):
+        return ("notarized", f"{name} 没有公证票据")
+    return None
 
 
-# 公证核验只用系统自带的 codesign：/usr/bin/xcrun 在没装命令行工具的 Mac 上是个壳，调它会失败，还会弹「安装命令行开发者工具」的框。
-# 不加 --check-notarization 时 codesign 不上网，只认钉在包上的票据和系统已经验过的票据，离线也能答，不弹框，也不看 Gatekeeper 开没开
-NOTARIZED_REQUIREMENT = f'anchor apple generic and certificate leaf[subject.OU] = "{TEAM_ID}" and notarized'
-
-
-def notarization_check(path: str, deep: bool = True) -> list:
-    """核「苹果的证书链、我们的 Team ID、公证过」的 codesign 命令。-R 的值以 = 开头才当要求文本，不然会当文件路径"""
-    return ["/usr/bin/codesign", "--verify", "--strict"] + (["--deep"] if deep else []) + ["-R=" + NOTARIZED_REQUIREMENT, path]
-
-
-def notarized(path: str, deep: bool = True) -> bool:
-    return subprocess.run(notarization_check(path, deep), capture_output=True, text=True).returncode == 0
+def verify_app(app: str, bundle_id: Optional[str] = None) -> None:
+    """装之前核签名（审查 2026-10-17：之前只看文件名和清单）：check_app 不过就抛 DownloadError。
+    没有跳过的环境变量（H3：正式版不认开发用的变量）；实验室实例要装未签名的包，由调用方传 verify=False"""
+    why = check_app(app, bundle_id)
+    if why:
+        raise DownloadError(why[1])
 
 
 def stapled_ticket(app: str) -> bool:
@@ -596,16 +633,25 @@ def fetch_item(item: dict, dest_dir: str, progress: Optional[Callable[[str, int,
     return final
 
 
-def make_item_from_dir(src_dir: str, name: str, kind: str, version: str, url_base: str) -> dict:
-    """给发布脚本用：把一个目录（模型）描述成清单项，算每个文件的大小和 sha256。url_base 末尾不带 /。"""
-    files = []
-    for root, _, names in os.walk(src_dir):
+def dir_files(src_dir: str) -> list:
+    """目录里会进清单项的文件（相对路径）：隐藏文件、隐藏目录（如 huggingface_hub 的 .cache/）里的东西
+    和下载留下的 .lock / .part / .tmp 不算。"""
+    out = []
+    for root, dirs, names in os.walk(src_dir):
+        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
         for n in sorted(names):
             if n.startswith(".") or n.endswith((".lock", ".part", ".tmp")):
                 continue
-            p = os.path.join(root, n)
-            rel = os.path.relpath(p, src_dir)
-            files.append({"path": rel, "size": os.path.getsize(p), "sha256": sha256_file(p)})
+            out.append(os.path.relpath(os.path.join(root, n), src_dir))
+    return out
+
+
+def make_item_from_dir(src_dir: str, name: str, kind: str, version: str, url_base: str) -> dict:
+    """给发布脚本用：把一个目录（模型）描述成清单项，算每个文件的大小和 sha256。url_base 末尾不带 /。"""
+    files = []
+    for rel in dir_files(src_dir):
+        p = os.path.join(src_dir, rel)
+        files.append({"path": rel, "size": os.path.getsize(p), "sha256": sha256_file(p)})
     return {"kind": kind, "version": version, "dir": os.path.basename(src_dir.rstrip("/")), "files": files,
             "urls": [url_base + "/{path}"]}
 

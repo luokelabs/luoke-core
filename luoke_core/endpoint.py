@@ -1,10 +1,8 @@
 """给高级用户的本机端点（顶层 ADR 0014 修订，2026-10-19 定）：OpenAI 兼容，只听 127.0.0.1，带密钥，默认关。
 
 让 pi 这类工具改 base_url 和 key 就能用主控的引擎，不再单独跑一个 oMLX（"体系里不应该有脱离主控的 LLM 运行实例"）。
-- 模型：主控自己这一档的底座（配方里的名字），和用户登记的本机模型（写成 user/<名字>）。登记的只读、只克隆进主控的模型目录，
-  不改用户的文件和设置；不进评测和支持台账，质量由用户自己负责。
-- 让路：请求算"用户在等"，排在后台前面，打字照旧最优先（打分是单独的进程）。引擎一次只留一个生成模型：要用户的模型就先打断后台、
-  等手上用底座的请求做完、卸掉底座再加载；放不下答 507。用户模型闲了 USER_MODEL_IDLE_SECS 就卸掉，换回底座。
+- 模型：只有主控自己这一档的底座（配方里的名字）。不接受用户另外登记的模型（权重没按发布清单核过哈希）。
+- 让路：请求算"用户在等"，排在后台前面，打字照旧最优先（打分是单独的进程）。
 - 安全（ADR 0013 保留的）：只听本机；Host 只认 127.0.0.1 / localhost；网页发的（带 Origin，或 Sec-Fetch-Site 不是 none）一律拒绝；请求体有上限；
   请求文字不落盘、不进日志（日志只记模型、token 数、耗时、结束原因）。
 """
@@ -14,22 +12,16 @@ import http.client
 import http.server
 import json
 import os
-import re
 import secrets
-import shutil
 import socket
 import socketserver
 import threading
-import time
-from typing import Callable, Optional
+from typing import Optional
 
 from .engine import engine_package
 
 DEFAULT_PORT = 17860            # 避开邮件助手页面的 8765、oMLX 的 8000、Ollama 的 11434、LM Studio 的 1234
 PORT_TRIES = 20                 # 默认的被占了，往后找空的
-USER_MODEL_IDLE_SECS = 300
-USER_PREFIX = "user/"
-REGISTRY = "user-models.json"
 KEYFILE = "endpoint-key"
 PASS_FIELDS = ("messages", "max_tokens", "temperature", "top_p", "top_k", "stop", "seed", "presence_penalty", "frequency_penalty",
                "repetition_penalty", "response_format", "tools", "tool_choice", "parallel_tool_calls", "logprobs", "top_logprobs",
@@ -53,117 +45,6 @@ def pick_port(want: int) -> Optional[int]:
         if port_free(p):
             return p
     return None
-
-
-# ---- 用户登记的本机模型 ----------------------------------------------------------------------------------------
-
-def slug(name: str) -> str:
-    s = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-.")
-    return s[:80] or "model"
-
-
-def check_model_dir(path: str) -> tuple:
-    """是不是一个能用的 MLX 模型目录：有 config.json 和至少一个 .safetensors。返回 (总字节数, 问题说明)。"""
-    if not os.path.isdir(path):
-        return 0, "不是文件夹"
-    if not os.path.isfile(os.path.join(path, "config.json")):
-        return 0, "里面没有 config.json，不像一个 MLX 模型"
-    size, weights = 0, 0
-    for root, _d, files in os.walk(path):
-        for f in files:
-            p = os.path.join(root, f)
-            if os.path.isfile(p):
-                size += os.path.getsize(p)
-                weights += f.endswith(".safetensors")
-    if not weights:
-        return 0, "里面没有 .safetensors 权重"
-    return size, None
-
-
-class UserModels:
-    """主控环境里的 user-models.json：[{name, source, dir, size_gb, how: clone/link, at}]。模型放在主控的模型目录下 user-<名字>。"""
-
-    def __init__(self, env_dir: str, model_dir: str, log: Callable[[str], None]):
-        self.path = os.path.join(env_dir, REGISTRY)
-        self.model_dir = model_dir
-        self.log = log
-        self.lock = threading.Lock()
-
-    def list(self) -> list:
-        try:
-            with open(self.path, encoding="utf-8") as f:
-                items = json.load(f).get("models") or []
-        except (OSError, ValueError):
-            return []
-        return [m for m in items if isinstance(m, dict) and m.get("name") and m.get("dir")]
-
-    def _save(self, items: list) -> None:
-        tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"models": items}, f, ensure_ascii=False, indent=1)
-        os.replace(tmp, self.path)
-
-    def get(self, name: str) -> Optional[dict]:
-        return next((m for m in self.list() if m["name"] == name), None)
-
-    def add(self, source: str, name: Optional[str] = None) -> dict:
-        """登记：只读、只克隆。同一个卷上用 APFS 克隆（不多占空间，原文件以后删了也不影响）；不在同一个卷上就放一个指向原目录的链接。"""
-        from . import download
-        source = os.path.realpath(os.path.expanduser(source))
-        size, problem = check_model_dir(source)
-        if problem:
-            raise ValueError(problem)
-        name = slug(name or os.path.basename(source))
-        with self.lock:
-            items = [m for m in self.list() if m["name"] != name]
-            dest = os.path.join(self.model_dir, "user-" + name)
-            if os.path.lexists(dest):
-                self._remove_dir(dest)
-            os.makedirs(self.model_dir, exist_ok=True)
-            how = "clone"
-            same_volume = os.stat(source).st_dev == os.stat(self.model_dir).st_dev
-            if same_volume:
-                staging = dest + ".partial"
-                shutil.rmtree(staging, ignore_errors=True)
-                try:
-                    for root, _d, files in os.walk(source):
-                        for f in files:
-                            rel = os.path.relpath(os.path.join(root, f), source)
-                            if not download.clone_file(os.path.join(root, f), os.path.join(staging, rel)):
-                                raise OSError(f"克隆不了 {rel}")
-                    os.replace(staging, dest)
-                except OSError:
-                    shutil.rmtree(staging, ignore_errors=True)
-                    raise
-            else:
-                os.symlink(source, dest)
-                how = "link"
-            m = {"name": name, "source": source, "dir": os.path.basename(dest), "size_gb": round(size / 1e9, 2), "how": how,
-                 "at": time.strftime("%Y-%m-%d %H:%M")}
-            items.append(m)
-            self._save(items)
-        self.log(f"endpoint: registered user model {name} ({m['size_gb']} GB, {how}; source untouched)")
-        return m
-
-    @staticmethod
-    def _remove_dir(p: str) -> None:
-        if os.path.islink(p):
-            os.remove(p)                 # 只删链接，不碰用户的原目录
-        else:
-            shutil.rmtree(p)
-
-    def remove(self, name: str) -> bool:
-        with self.lock:
-            items = self.list()
-            m = next((x for x in items if x["name"] == name), None)
-            if not m:
-                return False
-            p = os.path.join(self.model_dir, m["dir"])
-            if os.path.lexists(p) and os.path.basename(p).startswith("user-"):
-                self._remove_dir(p)
-            self._save([x for x in items if x["name"] != name])
-        self.log(f"endpoint: removed user model {name} (its clone in the hub's model dir; the source is untouched)")
-        return True
 
 
 # ---- 密钥 ------------------------------------------------------------------------------------------------

@@ -58,6 +58,7 @@ tools/dev_app.sh --build     # 只打包
 - **包名**：「螺壳（dev）」
 - **签名**：钥匙串里有 Developer ID 证书时，打完用它重签（`tools/release_sign.sh`，不公证）。完全磁盘访问、通知这些系统权限按签名记，ad-hoc 签名每打一次都会变，系统设置里开关还开着也不算数；用 Developer ID 签，bundle id 和团队不变，授过一次重打以后照样认。没有证书或 `DEV_SIGN=0` 时退回 ad-hoc，脚本会提示权限可能要重新授权。
 - **包**：只有一份，在 `~/Codes/luoke/luoke-core/app/build-dev.noindex/螺壳（dev）.app`，哪个 worktree 起都打到这里（`DEV_APP_OUT` 可换，只在没有这个检出的机器上用）。跑着的时候登记在 LaunchServices 里：通知中心靠它认这个 app，系统设置的通知里有它自己的一行；`luoke://` 链接也落到它。`--stop` 时注销，链接回到本机装着的螺壳。
+- **单独安装的配件照正式版核签名**：`~/Applications`、`~/Library/Input Methods` 里的配件，主控扫到时核签名（螺壳实验室的 Developer ID、标识和清单一致、公证过），核不过的不列出、不拉起、不排空闲任务。本机自己编的配件（ad-hoc 或 Apple Development 签的输入法等）要连开发版，`tools/dev_app.sh --allow-local <配件.app>` 按它现在的 cdhash 记进环境目录的 `dev-allow-local.txt`；重编以后 cdhash 变了，要再放行一次。只有开发版、实验室构建读这份名单，正式版不读。
 - **首次运行进度、系统权限**：开发版一份、正式版一份。主控的设置在环境目录里，和装着的螺壳同一份。
 - **不自己升级**：要新的就重打一份。
 

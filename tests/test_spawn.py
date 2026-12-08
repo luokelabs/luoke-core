@@ -118,5 +118,22 @@ class EnginePidfileTest(unittest.TestCase):
         self.assertIn(spawn.FLAG, procs.argv(p.pid))
 
 
+class MachineCommandsTest(unittest.TestCase):
+    def test_system_commands_are_disclaimed(self):
+        """主控起的 sysctl、pmset、vm_stat 这些只读的系统命令 disclaim 起，不算在螺壳名下（安全审查留下的那条）"""
+        import subprocess
+        import unittest.mock
+        from luoke_core import machine
+        seen = []
+        with unittest.mock.patch.object(spawn, "trampoline", return_value="/A/螺壳.app/Contents/MacOS/LuokeCore"), \
+                unittest.mock.patch.object(subprocess, "run", side_effect=lambda argv, **kw: seen.append(argv) or subprocess.CompletedProcess(argv, 0, "", "")):
+            machine.on_ac()
+            machine.sysctl("hw.memsize")
+            machine.memory_sample()
+        self.assertTrue(seen)
+        for argv in seen:
+            self.assertEqual(argv[:2], ["/A/螺壳.app/Contents/MacOS/LuokeCore", spawn.FLAG], argv)
+
+
 if __name__ == "__main__":
     unittest.main()

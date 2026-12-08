@@ -42,7 +42,7 @@ def parse_jobs(manifest: dict) -> list:
         spec = dict(DEFAULTS, **{k: j[k] for k in DEFAULTS if k in j})
         spec.update({"key": f"{manifest['accessory']}.{j['name']}", "accessory": manifest["accessory"], "name": j["name"],
                      "command": list(j["command"]), "exec": exe, "bundle_id": manifest.get("bundle_id"), "_app": manifest.get("_app"),
-                     "_env": manifest.get("_env"), "tool": tool, "first_use": j.get("first_use") is True,
+                     "_env": manifest.get("_env"), "_signed": manifest.get("_signed"), "_tree": manifest.get("_tree"), "tool": tool, "first_use": j.get("first_use") is True,
                      # 给人看的名字（可选，11-12 和 luoke-agent 商定：右边栏的任务队列显示；没写就由界面用应用名加任务名）
                      "title": j["title"].strip()[:40] if isinstance(j.get("title"), str) and j["title"].strip() else None})
         out.append(spec)
@@ -89,14 +89,17 @@ class Running:
 class IdleJobs:
     def __init__(self, now: Callable[[], float], quiet: Callable[[], bool], background_state: Callable[[bool], tuple],
                  busy: Callable[[], bool], state: dict, save_state: Callable[[], None], log: Callable[[str], None],
-                 socket_path: Callable[[], Optional[str]], logs_dir: str, on_change: Optional[Callable[[Optional[str]], None]] = None):
+                 socket_path: Callable[[], Optional[str]], logs_dir: str, on_change: Optional[Callable[[Optional[str]], None]] = None,
+                 ui_language: Optional[Callable[[], Optional[str]]] = None):
         self.now, self.quiet, self.background_state, self.busy = now, quiet, background_state, busy
         self.on_change = on_change or (lambda accessory: None)   # 告诉派发器：哪个配件的空闲任务在跑（None 表示没有）
+        self.ui_language = ui_language or (lambda: None)        # 界面语言（zh / en）：给任务的 LUOKE_LANG，应用按它决定给人看的字用哪种语言
         self.state, self.save_state, self.log, self.socket_path, self.logs_dir = state, save_state, log, socket_path, logs_dir
         self.running: Optional[Running] = None
         self.last_skip: dict = {}
         self.right_now: set = set()     # 用户刚点了要它跑（开启应用后的第一次）：下一个采样就起，安静、电源这些都不看
         self.soon: set = set()          # 要求"下一个安静时刻就跑"的任务：不等 min_interval，其余条件照旧（内部版 / 本机版的 /jobs/run）
+        self.on_signature_changed: Optional[Callable[[str], None]] = None     # 起之前发现包变过：主控忘掉这一份核过的签名（Signatures.forget）
 
     # ---- 每个采样周期调一次 ----------------------------------------------------------------------------
     def tick(self, manifests: dict) -> None:
@@ -141,6 +144,14 @@ class IdleJobs:
         fill = {"memory": accessories.default_memory_path(), "tool": spec["accessory"]}
         args = [a.format(**fill) if isinstance(a, str) else a for a in spec["command"]]
         launcher = tool_launcher(spec["_app"]) if spec.get("tool") else None
+        if not accessories.signature_unchanged(spec):      # 核过签名以后包被换过、包里有文件变过：不起，忘掉核过的结果，下一轮重扫重核
+            self.state["jobs"][spec["key"]] = {"last_start": self.now(), "last_end": self.now(), "exit": None, "reason": "launch_failed: changed"}
+            self.save_state()
+            self.log(f"job {spec['key']}: app changed since its signature was checked, not started")
+            forget = getattr(self, "on_signature_changed", None)
+            if forget:
+                forget(spec["_app"])
+            return
         if spec.get("tool") and not launcher:
             self.state["jobs"][spec["key"]] = {"last_start": self.now(), "last_end": self.now(), "exit": None, "reason": "launch_failed: no_launcher"}
             self.save_state()
@@ -159,6 +170,9 @@ class IdleJobs:
             env["LUOKE_HUB_SOCKET"] = self.socket_path()
         if os.environ.get("LUOKE_HOME"):
             env["LUOKE_HOME"] = os.environ["LUOKE_HOME"]
+        lang = self.ui_language()
+        if lang:
+            env["LUOKE_LANG"] = lang
         env.update(spec.get("_env") or {})
         os.makedirs(self.logs_dir, exist_ok=True)
         stderr_path = os.path.join(self.logs_dir, f"{spec['key']}.stderr")

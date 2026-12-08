@@ -45,18 +45,22 @@ from pathlib import Path
 import mlx.core as mx
 
 try:
-    from luoke_core.worker import mediaops, textops
-except ImportError:      # 工作进程跑在引擎包的 Python 里，luoke_core 不在它的路径上：按文件名读旁边的 mediaops.py、textops.py（同 score_worker 读 textops）
+    from luoke_core.worker import loadguard, mediaops, textops
+except ImportError:      # 工作进程跑在引擎包的 Python 里，luoke_core 不在它的路径上：按文件名读旁边的 mediaops.py、textops.py、loadguard.py（同 score_worker 读 textops）
     _spec = importlib.util.spec_from_file_location("luoke_mediaops", os.path.join(os.path.dirname(os.path.abspath(__file__)), "mediaops.py"))
     mediaops = importlib.util.module_from_spec(_spec)
     _spec.loader.exec_module(mediaops)
     _spec = importlib.util.spec_from_file_location("luoke_textops", os.path.join(os.path.dirname(os.path.abspath(__file__)), "textops.py"))
     textops = importlib.util.module_from_spec(_spec)
     _spec.loader.exec_module(textops)
+    _spec = importlib.util.spec_from_file_location("luoke_loadguard", os.path.join(os.path.dirname(os.path.abspath(__file__)), "loadguard.py"))
+    loadguard = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(loadguard)
 
 DEFAULT_MAX_TOKENS = 2048
 BATCH = 16          # 同 digup 的 BATCH["text"]
 MODEL_MODULE = "mlx_vlm.models.embedding_gemma2"
+MODEL_TYPE = "embedding_gemma2"     # 只加载这一种：mlx-vlm 按 model_type 选加载类和处理器，别的类型（got 等）有写死 trust_remote_code=True 的
 MARKERS: list = []     # 模型分词器里的记号（main 里读）：配件的文字先中和再分词（同 score_worker）
 VENDOR_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor", "embedding_gemma2")
 
@@ -81,6 +85,15 @@ def ensure_model_module() -> str:
     return "vendor"
 
 
+def check_model_dir(model_dir) -> None:
+    """加载前核目录：没有 model_file、model_type 是 embedding_gemma2（也按 mlx-vlm 自己的解析核：它会按 architectures 等改写类型）。"""
+    try:
+        from mlx_vlm.utils import get_model_type
+    except ImportError:      # 老的 mlx-vlm（0.7.1）没有这个函数：只核 config 里写的
+        get_model_type = None
+    loadguard.check_model_dir(model_dir, MODEL_TYPE, resolve=get_model_type)
+
+
 def load_model(model_dir):
     """返回 (model, tokenizer, 用的哪份模型代码)。只加载文字部分（同 digup --text-only）。"""
     from mlx_vlm.embedding_loader import load_embedding_model
@@ -88,17 +101,20 @@ def load_model(model_dir):
     from transformers import AutoTokenizer
 
     source = ensure_model_module()
+    check_model_dir(model_dir)
     config = load_config(model_dir)
     config["audio_config"] = None
     config["vision_config"] = None
-    try:
-        model = load_embedding_model(Path(model_dir), config=config)
-    except ValueError as e:
-        if "not supported" in str(e):      # mlx-vlm 的 get_model_and_args：没有这个模型类型
-            raise RuntimeError(f"引擎包里的 mlx-vlm 加载不了 {config.get('model_type')}（EmbeddingGemma 2 要 mlx-vlm fec3f50 以后）") from e
-        raise
+    with loadguard.no_remote_code():
+        try:
+            model = load_embedding_model(Path(model_dir), config=config)
+        except ValueError as e:
+            if "not supported" in str(e):      # mlx-vlm 的 get_model_and_args：没有这个模型类型
+                raise RuntimeError(f"引擎包里的 mlx-vlm 加载不了 {config.get('model_type')}（EmbeddingGemma 2 要 mlx-vlm fec3f50 以后）") from e
+            raise
+        tok = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=False)
     mx.eval(model.parameters())
-    return model, AutoTokenizer.from_pretrained(model_dir), source
+    return model, tok, source
 
 
 def load_media_model(model_dir):
@@ -109,9 +125,14 @@ def load_media_model(model_dir):
     source = ensure_model_module()
     if source != "engine":
         raise RuntimeError("图片和声音要引擎包的 mlx-vlm 自带 embedding_gemma2（≥ 0.7.8，oMLX 0.7.1 起）；主控自带的只有文字部分")
-    model, processor = load(model_dir)
+    # mlx_vlm.load 不看 trust_remote_code 就执行 config.json 的 model_file：先核目录
+    check_model_dir(model_dir)
+    # 显式 False：mlx-vlm 给 embedding_gemma2 等的处理器默认 trust_remote_code=True，不传就会导入目录里 auto_map 指的模块
+    with loadguard.no_remote_code():
+        model, processor = load(model_dir, trust_remote_code=False)
+        tok = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=False)
     mx.eval(model.parameters())
-    return model, AutoTokenizer.from_pretrained(model_dir), processor, source
+    return model, tok, processor, source
 
 
 def decode_audio(b64: str, sampling_rate: int, max_secs: float):

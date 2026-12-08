@@ -112,6 +112,8 @@ final class OneWindowRoutingTests: XCTestCase {
         XCTAssertTrue(UpgradeNotDone.show("原来的螺壳照常能用。"))
         XCTAssertEqual(fake.presented.last?.id, UpgradeNotDone.hostID)
         XCTAssertEqual(fake.presented.last?.style, .card)
+        XCTAssertTrue(UpgradeNotDone.show("macOS 的「App 管理」权限挡住了这次替换。", askSettings: true))
+        XCTAssertEqual(fake.presented.last?.id, UpgradeNotDone.hostID)
     }
 
     /// 记忆在主窗口的「记忆」页里打开，不起浏览器的那个界面

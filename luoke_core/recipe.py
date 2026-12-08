@@ -10,6 +10,8 @@ import math
 import re
 from typing import Optional
 
+from . import machine
+
 TASK_NAME = re.compile(r"^[a-z0-9][a-z0-9-]*\.[a-z0-9][a-z0-9.-]*$")
 # 用专用模型（主控监管的工作进程）的任务：打分、联想、嵌入、转写（2026-11-05 加，core-private#22）；generate 用底座
 SPECIAL_KINDS = ("score", "predict", "embed", "transcribe")
@@ -40,9 +42,18 @@ class Recipe:
 
     def _check(self) -> None:
         for name, t in self.tiers.items():
-            for k in ("min_gb", "max_gb", "guard_gb", "base_resident", "background_input_chars"):
+            for k in ("min_gb", "max_gb", "base_resident", "background_input_chars"):
                 if k not in t:
                     raise RecipeError(f"硬件档 {name} 缺 {k}")
+            # 引擎的内存上限：guard_gb 写死一个数，或 guard_reserve_gb 按这台机器的内存算（guard_gb()），两个写一个
+            if ("guard_gb" in t) == ("guard_reserve_gb" in t):
+                raise RecipeError(f"硬件档 {name} 的 guard_gb、guard_reserve_gb 要写且只写一个")
+            if "guard_reserve_gb" in t and not re.fullmatch(r"[1-9][0-9]*", name):
+                raise RecipeError(f"硬件档 {name} 写了 guard_reserve_gb，档名要是标称内存（GB）")
+            for k in ("guard_gb", "guard_reserve_gb"):
+                v = t.get(k)
+                if k in t and (isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0):
+                    raise RecipeError(f"硬件档 {name} 的 {k} 要是不小于 0 的数：{v!r}")
         for tier, a in self.assignment.items():
             if tier not in self.tiers:
                 raise RecipeError(f"模型分配里的档 {tier} 没有定义")
@@ -80,8 +91,22 @@ class Recipe:
                 return name
         return None
 
-    def tier(self, name: str) -> dict:
-        return self.tiers[name]
+    def tier(self, name: str, mem_gb: Optional[float] = None, at_tier: bool = False) -> dict:
+        """档的参数。给了这台机器的内存，guard_gb 换成按它算的（guard_gb()）。"""
+        t = self.tiers[name]
+        return t if mem_gb is None else dict(t, guard_gb=self.guard_gb(name, mem_gb, at_tier))
+
+    def guard_gb(self, name: str, mem_gb: float, at_tier: bool = False) -> float:
+        """引擎的内存上限（GB，主控再扣在跑的专用模型）。档写了 guard_gb 就用它；写的是 guard_reserve_gb，按这台机器算：
+        min(内存 − guard_reserve_gb, Metal 默认工作集上限)。at_tier（选了和这台机器不同的档）时内存再封在档的标称内存（档名），
+        和那一档的机器上一样。"""
+        t = self.tiers[name]
+        if "guard_reserve_gb" not in t:
+            return t["guard_gb"]
+        if at_tier:         # 大内存机器选了低一档：不超过那一档的机器上算出来的数
+            mem_gb = min(mem_gb, float(name))
+        gb = min(mem_gb - float(t["guard_reserve_gb"]), machine.metal_cap_gb(mem_gb))
+        return round(max(gb, 1.0), 1)       # 0 是不设上限：内存小到算不出正数时给 1 GB，不放开
 
     def base_for(self, tier: str) -> Optional[str]:
         return (self.assignment.get(tier) or {}).get("base")
@@ -116,7 +141,8 @@ class Recipe:
 
     def vector_space(self, task: str, tier: str) -> Optional[str]:
         """嵌入任务在这一档的向量空间标识（例如 "embeddinggemma-2/1"）；不是嵌入任务或这一档没分配模型就 None。
-        实验室定：换了模型或引擎以后，新向量对参考向量集仍然余弦 ≥ 0.999 就不变，否则后面的数加一。配件只比相等，不解析。"""
+        实验室定：换了模型或引擎以后，新向量对参考向量集每条仍然够得上它自己的线就不变，否则后面的数加一（线：文字、PNG、声音 0.999；
+        两条 JPEG photo-140、frame-70 0.998，参考向量和螺壳引擎解 JPEG 用的解码器不同）。配件只比相等，不解析。"""
         t = self.tasks.get(task)
         if not t or t["kind"] != "embed":
             return None

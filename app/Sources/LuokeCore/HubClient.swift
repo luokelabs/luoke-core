@@ -106,6 +106,7 @@ struct HubStatus {
     let batteryMode: String
     /// 低电量模式时暂停后台（旧主控不给是 nil）
     let pauseOnLowPower: Bool?
+    let uiLanguage: String?           // 本体上次告诉主控的界面语言（没说过是 nil）
     let onAC: Bool
     let breaker: String?
     let memoryTier: String?
@@ -159,6 +160,7 @@ struct HubStatus {
         backgroundOnBattery = st["background_on_battery"] as? Bool ?? false
         batteryMode = st["battery_mode"] as? String ?? (backgroundOnBattery ? "normal" : "light")
         pauseOnLowPower = st["pause_on_low_power"] as? Bool
+        uiLanguage = st["ui_language"] as? String
         onAC = (o["power"] as? [String: Any])?["on_ac"] as? Bool ?? true
         breaker = o["breaker"] as? String
         smokeOK = (o["smoke"] as? [String: Any])?["ok"] as? Bool

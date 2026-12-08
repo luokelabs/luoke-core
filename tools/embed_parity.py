@@ -1,5 +1,5 @@
-"""嵌入任务的 pass/fail（顶层 ADR 0018，2026-10-16）：主控 /v1/embed 算出的向量和 luoke-search 的参考向量，每条余弦都要 ≥ 0.999
-——够了就和已建的索引在同一个向量空间，用户不用重建。
+"""嵌入任务的 pass/fail（顶层 ADR 0018，2026-10-16）：主控 /v1/embed 算出的向量和 luoke-search 的参考向量，每条余弦都要够得上它的线
+（JPEG 两条 0.998、别的 0.999，见下面的「线」）——够了就和已建的索引在同一个向量空间，用户不用重建。
 
     python3 tools/embed_parity.py --socket <实验室主控的 socket> --vectors <luoke-search>/Tests/Reference/vectors.json [--result <结果.json>]
 
@@ -15,7 +15,11 @@ screen.png 预算 280、photo.jpg 预算 140、同一张 photo.jpg 预算 70、s
 
 发布评测（tools/release_evals.json 的 luoke-search.embed）每档各跑一遍、带 `--media auto`：向量和档无关，但这一档的嵌入进程
 起不起得来、答不答得上、收不收图片和声音是按档的。`--result` 写给发布脚本汇总（summary embed-parity）：主控在哪一档、每条的余弦、最低的、过没过；
-请求没成也写（带 error）。退出码：0 全过，1 有一条低于 0.999，2 请求没成。
+请求没成也写（带 error）。退出码：0 全过，1 有一条低于它的线，2 请求没成。
+
+线：文字和 PNG（screen-280）、声音都是 0.999；两条 JPEG（photo-140、frame-70，都是 photo.jpg）是 0.998。参考向量是用 Pillow 解的 JPEG，
+螺壳引擎用系统的 ImageIO 解，两边解出来的像素本来就差一点，所以 JPEG 留一点容差（2026-11-26/27 定，引擎不改；评测口径不变，
+也不必和 oMLX 运行时一致）。每条用的线写进结果。
 """
 from __future__ import annotations
 
@@ -31,6 +35,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 AGREEMENT = 0.999      # luoke-search HubParityTests.agreement（digup ReferenceVectorTests.agreement）
+JPEG_AGREEMENT = 0.998     # 只给 JPEG：参考向量用 Pillow 解码，螺壳引擎用 ImageIO（2026-11-26/27 定）
 TASK = "luoke-search.embed"
 
 
@@ -75,6 +80,12 @@ MEDIA = {
 }
 
 
+def threshold_for(name: str) -> float:
+    """这一条的线：JPEG（MEDIA 里文件是 .jpg 的）0.998，别的都是 0.999。"""
+    media = MEDIA.get(name)
+    return JPEG_AGREEMENT if media and media[0].lower().endswith((".jpg", ".jpeg")) else AGREEMENT
+
+
 def reference_media(ref_dir: str) -> dict:
     """名字 → inputs 里的一条（base64 字节；只在内存里，不复制文件）。"""
     import base64
@@ -105,20 +116,22 @@ def cosine(a: list, b: list) -> float:
     return dot / (na * nb) if na and nb else 0.0
 
 
-def check(reference: dict, got: dict, threshold: float = AGREEMENT, names=None) -> tuple:
-    """(全过没有, [(名字, 余弦), ...])。names 缺省是 got 里的；这次没算出来（或答了 null）的、参考向量里没有的，都算 0。"""
+def check(reference: dict, got: dict, threshold=None, names=None) -> tuple:
+    """(全过没有, [(名字, 余弦), ...])。names 缺省是 got 里的；这次没算出来（或答了 null）的、参考向量里没有的，都算 0。
+    threshold 缺省时每条按 threshold_for 的线；给了就所有条目都用它。"""
     names = list(names) if names is not None else list(got)
     rows = [(name, cosine(got[name], reference[name]) if got.get(name) and name in reference else 0.0) for name in names]
-    return bool(rows) and all(c >= threshold for _, c in rows), rows
+    return bool(rows) and all(c >= (threshold if threshold is not None else threshold_for(n)) for n, c in rows), rows
 
 
 def result_doc(ref: dict, vectors_sha256: str, names: list, rows: list, ok: bool, hub: dict, rep: dict, media: bool,
                error=None) -> dict:
-    """--result 的内容（tools/release.py 的 summarize_embed_parity 读）。rows 是 check 的结果；请求没成时 rows 为空、带 error。"""
-    return {"task": TASK, "tier": hub.get("tier"), "status": hub.get("status"), "threshold": AGREEMENT, "media": media,
+    """--result 的内容（tools/release.py 的 summarize_embed_parity 读）。rows 是 check 的结果；请求没成时 rows 为空、带 error。
+    threshold 是文字的线（旧的读法照旧能用）；每条实际用的线在 rows 的 threshold 里，JPEG 的线另记在 jpeg_threshold。"""
+    return {"task": TASK, "tier": hub.get("tier"), "status": hub.get("status"), "threshold": AGREEMENT, "jpeg_threshold": JPEG_AGREEMENT, "media": media,
             "made_with": ref.get("made_with"), "vector_version": ref.get("vector_version"), "vectors_sha256": vectors_sha256,
             "expected": len(names), "model": rep.get("model"), "vector_space": rep.get("vector_space"), "dims": rep.get("dims"),
-            "ms": rep.get("ms"), "rows": [{"name": n, "cosine": round(c, 6)} for n, c in rows],
+            "ms": rep.get("ms"), "rows": [{"name": n, "cosine": round(c, 6), "threshold": threshold_for(n)} for n, c in rows],
             "min_cosine": round(min(c for _, c in rows), 6) if rows else None, "ok": bool(ok), "error": error,
             "date": time.strftime("%Y-%m-%d")}
 
@@ -201,8 +214,9 @@ def main(argv=None) -> int:
         print(f"媒体 {len(mnames)} 条：{mrep.get('ms')} ms" + "".join(f"；{n} 出错 {e}" for n, e in errors.items() if e))
         ok, rows = ok and mok, rows + mrows
     for name, cos in rows:
-        print(f"  {'过' if cos >= AGREEMENT else '没过'}  {name:14s} 余弦 {cos:.5f}")
-    print("通过：和已建的索引同一个向量空间" if ok else f"没通过：有一条低于 {AGREEMENT}")
+        th = threshold_for(name)
+        print(f"  {'过' if cos >= th else '没过'}  {name:14s} 余弦 {cos:.5f}（线 {th}）")
+    print("通过：和已建的索引同一个向量空间" if ok else "没通过：有一条低于它的线")
     write(rows, ok)
     return 0 if ok else 1
 

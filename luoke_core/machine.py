@@ -5,6 +5,8 @@ import re
 import subprocess
 from typing import Optional
 
+from . import spawn
+
 PAGE = 16384
 
 # 实测的 macOS 默认 GPU 工作集上限（Apple max_recommended_working_set_size）占物理内存的比例：
@@ -13,8 +15,10 @@ _METAL_RATIO = [(16, 0.74), (32, 0.78), (128, 0.84)]
 
 
 def _run(cmd: list, timeout: float = 5) -> str:
+    """跑一个只读的系统命令（sysctl、pmset、vm_stat、memory_pressure、ps）。disclaim 起（spawn.py）：不然系统把它们算在螺壳名下、
+    用螺壳的授权（安全审查留下的那条：主控起的 sysctl、pmset 还算螺壳）。"""
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout
+        return subprocess.run(spawn.disclaimed(cmd), capture_output=True, text=True, timeout=timeout, cwd="/").stdout
     except Exception:
         return ""
 

@@ -18,6 +18,14 @@ enum AppWindows {
         NSApp.setActivationPolicy(visible().isEmpty ? .accessory : .regular)
     }
 
+    /// 这次启动一起来就要开首次运行：启动做完之前就当普通 App（AppDelegate.applicationWillFinishLaunching）。
+    /// 只在菜单栏的 App 启动时系统不把它切到前台，等开窗口时再改普通 App、要前台，前台已经还给访达了，首次设置就开在访达窗口后面。
+    /// 截图、自检、安装器、不是装好的那一份不算：它们不开首次运行
+    static func regularAtLaunch(args: [String], installerLaunch: () -> Bool, canonicalCopy: () -> Bool, firstRunNeeded: () -> Bool) -> Bool {
+        if args.contains(where: { ["--render-ui", "--check-window", "--upgrade-from-dmg"].contains($0) }) { return false }
+        return !installerLaunch() && canonicalCopy() && firstRunNeeded()
+    }
+
     /// 开着的窗口：最小化了也算（主窗口能最小化，不然它一最小化，别的窗口一关，程序坞里就找不回它了）
     private static func visible() -> [NSWindow] {
         NSApp.windows.filter { ($0.isVisible || $0.isMiniaturized) && $0.styleMask.contains(.titled) }

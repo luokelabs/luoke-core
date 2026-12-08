@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import glob
+import hashlib
 import json
 import os
 import platform
@@ -11,8 +12,9 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
-from typing import Optional
+from typing import Callable, Optional
 
 from . import apps, procs, spawn
 
@@ -103,22 +105,284 @@ def bundled_memory(app: Optional[str] = None) -> Optional[dict]:
     return m
 
 
-def installed(extra_dirs: Optional[list] = None, only: Optional[list] = None, hub: Optional[str] = None, bundled: bool = True) -> dict:
+def installed(extra_dirs: Optional[list] = None, only: Optional[list] = None, hub: Optional[str] = None, bundled: bool = True,
+              signatures: Optional["Signatures"] = None, rejected: Optional[list] = None) -> dict:
     """bundle id → 清单。扫 ~/Applications、~/Library/Input Methods 和指定目录下的 .app；only 给了就只扫它（测试用）。
-    主控 .app 里带着螺壳记忆时，记忆以那份为准（盖过 ~/Applications 里旧的螺壳记忆.app，那份在启动时迁走）。"""
+    主控 .app 里带着螺壳记忆时，记忆以那份为准（盖过 ~/Applications 里旧的螺壳记忆.app，那份在启动时迁走）。
+    signatures 给了（正式版、开发实例）：单独安装的 .app 核过签名才收（Signatures），没核过、还在核的都不收；没给（实验室实例、测试）不核。
+    名字的规矩：luoke-core 和螺壳里带的应用的名字，单独安装的不能用；两份单独安装的同名，取这一类型该在的目录里那份，还分不出就都不收。
+    没收的记进 rejected（只有元数据：路径、bundle id、名字、类型、原因类别）。原因类别 bundled 不算核不过：螺壳里带着同一个 bundle id，
+    单独装的旧副本让位，记下来只为日志里看得到。"""
     dirs = list(only) if only is not None else DEFAULT_DIRS + list(extra_dirs or [])
-    out = {}
+    inside = []
+    if bundled and (only is None or hub):
+        inside = [m for m in [bundled_memory(hub)] + bundled_helpers(hub) if m]
+    taken_names = {"luoke-core"} | {m["accessory"] for m in inside}
+    taken_ids = {m["bundle_id"] for m in inside}
+    out: dict = {}
+    found = []
     for d in dirs:
-        for app in glob.glob(os.path.join(d, "*.app")):
+        for app in sorted(glob.glob(os.path.join(d, "*.app"))):
+            before = signature_key(app)
             m = load_manifest(app)
-            if m:
-                out[m["bundle_id"]] = m
-    mem = bundled_memory(hub) if bundled and (only is None or hub) else None
-    if mem:
-        out[mem["bundle_id"]] = mem
-    for m in bundled_helpers(hub) if bundled and (only is None or hub) else []:
+            if not m:
+                continue
+            if m["bundle_id"] in taken_ids:
+                _reject(rejected, m, "bundled")     # 收进螺壳以前单独装的旧副本：以螺壳里带的为准（不算核不过，记下来只为日志里看得到）
+                continue
+            if m["accessory"] in taken_names:
+                _reject(rejected, m, "reserved")
+                continue
+            if signatures is not None:
+                if signature_key(app) != before:
+                    _reject(rejected, m, "changed")        # 读清单的时候它在变：这一轮不收，下一轮再看
+                    continue
+                why = signatures.result(app, m["bundle_id"], before)
+                if why == PENDING:
+                    continue
+                if why:
+                    _reject(rejected, m, why)
+                    continue
+                m["_signed"] = before
+                m["_tree"] = signatures.verified_tree(app, before)
+            m["_dir_type"] = _dir_type(d)
+            found.append(m)
+    for m in _unique(found, rejected):
+        out[m["bundle_id"]] = m
+    for m in inside:
         out[m["bundle_id"]] = m
     return out
+
+
+def _dir_type(d: str) -> Optional[str]:
+    """这个目录是哪一类配件该在的地方：~/Library/Input Methods 是输入法的，~/Applications 是应用的（实验室实例是环境目录里带 .noindex 的同名目录）"""
+    base = os.path.basename(os.path.normpath(d))
+    if base in ("Input Methods", "Input Methods.noindex"):
+        return "input-method"
+    if base in ("Applications", "Applications.noindex"):
+        return "app"
+    return None
+
+
+def _unique(found: list, rejected: Optional[list]) -> list:
+    """同一个名字（或同一个 bundle id）只留一份：取这一类型该在的目录里的那一份；分不出来就都不收"""
+    for field in ("accessory", "bundle_id"):
+        groups: dict = {}
+        for m in found:
+            groups.setdefault(m[field], []).append(m)
+        keep = []
+        for same in groups.values():
+            if len(same) > 1:
+                home = [m for m in same if m.get("_dir_type") == (m.get("type") or "app")]
+                same_kept = home if len(home) == 1 else []
+                for m in same:
+                    if m not in same_kept:
+                        _reject(rejected, m, "duplicate")
+                same = same_kept
+            keep += same
+        found = keep
+    return found
+
+
+def _reject(rejected: Optional[list], m: dict, reason: str) -> None:
+    if rejected is not None:
+        rejected.append({"path": m.get("_app"), "bundle_id": m.get("bundle_id"), "accessory": m.get("accessory"),
+                         "type": m.get("type") or "app", "reason": reason})
+
+
+# ---- 单独安装的配件：扫到时核签名（H8 静态那层）。核一次 --deep 可能要几秒，结果按文件的 stat 记住，60 秒一次的重扫只看 stat ----
+PENDING = "pending"
+DEV_ALLOW_FILE = "dev-allow-local.txt"      # 开发版才读：本机自己编的配件（ad-hoc、Apple Development 签的）按 cdhash 放行，一行一个，dev_app.sh --allow-local 写
+
+
+def _signature_files(app: str) -> list:
+    """核过以后换了哪个就要重核：包本身、Contents、Info.plist、清单、签名的资源表、钉着的票据、主程序"""
+    contents = os.path.join(app, "Contents")
+    files = [app, contents, os.path.join(contents, "Info.plist"), os.path.join(app, MANIFEST_REL),
+             os.path.join(contents, "_CodeSignature", "CodeResources"), os.path.join(contents, "CodeResources")]
+    exe = (apps.read_plist(os.path.join(contents, "Info.plist")) or {}).get("CFBundleExecutable")
+    if isinstance(exe, str) and exe and "/" not in exe:
+        files.append(os.path.join(contents, "MacOS", exe))
+    return files
+
+
+def _stat_key(st: os.stat_result, ctime: bool = True) -> tuple:
+    """(设备, inode, 类型和权限, 大小, 修改时间, 变更时间)。变更时间（ctime）用户改不回去：原地改了文件、再把 mtime 改回去，ctime 照样变。
+    包本身那一层不算 ctime：LaunchServices 打开它时会往上写扩展属性（上次打开的时间），ctime 跟着变，并不是包被改了"""
+    return (st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns) + ((st.st_ctime_ns,) if ctime else ())
+
+
+def signature_key(app: str) -> tuple:
+    """真实路径和这几个文件的 stat（_stat_key）。60 秒一次的重扫只看它，便宜；包里别的文件（Python 配件的 .py、嵌套的程序）
+    靠 tree_key，在起它的程序之前看"""
+    out: list = [os.path.realpath(app)]
+    for p in _signature_files(app):
+        try:
+            out.append(_stat_key(os.lstat(p), ctime=p != app))
+        except OSError:
+            out.append(None)
+    return tuple(out)
+
+
+def tree_key(app: str) -> Optional[str]:
+    """整个包里每个文件、目录、链接的相对路径和 stat（_stat_key，带 ctime）的摘要：包里任何一个文件被改、加、删、换都会变。
+    核签名前后各算一次（Signatures._run），起空闲任务之前再算一次（signature_unchanged）。只 lstat、不读内容，几千个文件的
+    Python 配件也只要几十毫秒。读不全（目录读不了、中途被删）是 None，当变过"""
+    root = os.path.realpath(app)
+    h = hashlib.sha256()
+    failed: list = []
+    try:
+        h.update(repr(_stat_key(os.lstat(root), ctime=False)).encode())
+    except OSError:
+        return None
+    for d, dirs, files in os.walk(root, onerror=failed.append, followlinks=False):
+        dirs.sort()
+        for name in sorted(dirs + files):
+            p = os.path.join(d, name)
+            try:
+                st = os.lstat(p)
+            except OSError:
+                return None
+            h.update(repr((os.path.relpath(p, root), _stat_key(st))).encode())
+    return None if failed else h.hexdigest()
+
+
+def signature_unchanged(m: dict) -> bool:
+    """收进来以后包没换过、包里也没有哪个文件变过（起它的空闲任务之前看一眼：只看那几个文件的话，核过以后改 .py 照样会被起）；
+    没核过签名的清单（螺壳里带的、实验室实例）不管"""
+    want = m.get("_signed")
+    if want is None:
+        return True
+    tree = m.get("_tree")
+    return signature_key(m["_app"]) == want and tree is not None and tree_key(m["_app"]) == tree
+
+
+class Signatures:
+    """单独安装的配件的签名核验和缓存。result 答 None（核过了）、PENDING（还在核）或原因类别。
+    background：放到后台线程核（主控里），核完调 on_change（主控重扫一遍清单）；测试里同步核。
+    check：download.check_app，测试可以换。dev_allow：只有开发版给（dev_allowed），正式版是 None。"""
+
+    def __init__(self, check: Optional[Callable] = None, background: bool = False, on_change: Optional[Callable] = None,
+                 log: Callable = print, dev_allow: Optional[Callable] = None):
+        from . import download
+        self.check = check or download.check_app
+        self.background = background
+        self.on_change = on_change
+        self.log = log
+        self.dev_allow = dev_allow
+        self.lock = threading.Lock()
+        self.done: dict = {}          # app 路径 -> (signature_key, 结果, tree_key)
+        self.queue: list = []         # 等着核的 (app, bundle_id, key)
+        self.checking: Optional[tuple] = None     # 正在核的那一个
+        self.worker: Optional[threading.Thread] = None
+
+    def result(self, app: str, bundle_id: str, key: tuple) -> Optional[str]:
+        with self.lock:
+            hit = self.done.get(app)
+            if hit and hit[0] == key:
+                return hit[1]
+            self.done.pop(app, None)
+            if self.background:
+                if not any(q[0] == app and q[2] == key for q in self.queue + [self.checking or (None, None, None)]):
+                    self.queue.append((app, bundle_id, key))
+                if not (self.worker and self.worker.is_alive()):
+                    self.worker = threading.Thread(target=self._drain, name="accessory-signatures", daemon=True)
+                    self.worker.start()
+                return PENDING
+        return self._run(app, bundle_id, key)
+
+    def verified_tree(self, app: str, key: tuple) -> Optional[str]:
+        """核过的那一刻整个包的 tree_key（result 答 None 以后取，收进清单的 _tree）"""
+        with self.lock:
+            hit = self.done.get(app)
+            return hit[2] if hit and hit[0] == key else None
+
+    def forget(self, app: str) -> None:
+        """包里有文件变过（起空闲任务之前发现的）：忘掉这一份的结果，下一次重扫重核"""
+        with self.lock:
+            self.done.pop(app, None)
+
+    def busy(self) -> bool:
+        """还有排着队或正在核的"""
+        with self.lock:
+            return bool(self.queue) or self.checking is not None
+
+    def wait_idle(self, timeout: float) -> bool:
+        """等排着队的、正在核的都核完（最多 timeout 秒）。核完答 True"""
+        deadline = time.time() + max(0.0, timeout)
+        while self.busy():
+            if time.time() >= deadline:
+                return False
+            time.sleep(0.05)
+        return True
+
+    def _drain(self) -> None:
+        while True:
+            with self.lock:
+                if not self.queue:
+                    self.worker = self.checking = None
+                    return
+                app, bundle_id, key = self.checking = self.queue.pop(0)
+            self._run(app, bundle_id, key)
+            with self.lock:
+                self.checking = None
+                settled = (self.done.get(app) or (None,))[0] == key
+            if settled and self.on_change:      # 核的时候在变的（正在装）不马上重扫：等下一轮 60 秒的重扫，免得一直核
+                try:
+                    self.on_change()
+                except Exception as e:  # noqa: BLE001
+                    self.log(f"accessory signature: rescan failed: {e}")
+
+    def _run(self, app: str, bundle_id: str, key: tuple) -> Optional[str]:
+        tree = tree_key(app)
+        try:
+            why = self.check(app, bundle_id)
+        except Exception as e:  # noqa: BLE001  核的过程出错一律当没核过
+            why = ("unsigned", f"核签名出错：{type(e).__name__}")
+        if why and self.dev_allow:
+            try:
+                if self.dev_allow(app, bundle_id):
+                    self.log(f"accessory signature: {bundle_id} at {app} allowed by the dev allow-list ({why[0]})")
+                    why = None
+            except Exception:  # noqa: BLE001
+                pass
+        reason = why[0] if why else None
+        if signature_key(app) != key or tree is None or tree_key(app) != tree:
+            reason = "changed"       # 核的时候包在变：不记住，下一轮重核
+        else:
+            with self.lock:
+                self.done[app] = (key, reason, tree)
+        return reason       # 没收的由主控记日志（scan_accessories：只在 rejected 有变化时记，不刷屏）
+
+
+def dev_build(app: Optional[str] = None) -> bool:
+    """这份主控是不是开发版、实验室构建（自己的 bundle id 以 .dev 或 .lab 结尾）。按自带 Python 所在的 .app 认，不认 LUOKE_HUB_APP
+    这类环境变量：正式版里没有能把自己变成开发版的开关（H3）"""
+    if app is None:
+        exe = os.path.realpath(sys.executable)
+        marker = os.sep + os.path.join("Contents", "Resources", "python", "bin") + os.sep
+        app = exe.split(marker)[0] if marker in exe else None
+    if not app:
+        return False
+    bid = str((apps.read_plist(os.path.join(app, "Contents", "Info.plist")) or {}).get("CFBundleIdentifier") or "")
+    return bid.endswith(".dev") or bid.endswith(".lab")
+
+
+def dev_allowed(app: str, bundle_id: str, env_dir: str) -> bool:
+    """开发版才调（主控按 dev_build 决定给不给 Signatures 这个函数）：本机自己编的配件，签名完整、bundle id 和清单一致、
+    cdhash 记在环境目录的 dev-allow-local.txt 里，就放行。不看 Team、不看公证"""
+    from . import download
+    try:
+        with open(os.path.join(env_dir, DEV_ALLOW_FILE), encoding="utf-8") as f:
+            allowed = {line.strip().lower() for line in f if line.strip() and not line.startswith("#")}
+    except (OSError, ValueError):
+        return False
+    cd = (download.signing_info(app).get("CDHash") or "").lower()
+    if not cd or cd not in allowed:
+        return False
+    if (apps.read_plist(os.path.join(app, "Contents", "Info.plist")) or {}).get("CFBundleIdentifier") != bundle_id:
+        return False
+    return download._codesign_verify(app).returncode == 0
 
 
 HELPERS_REL = "Contents/Helpers"       # 收进主控 .app 的 Swift 应用（ADR 0022）：程序 luoke-x 在这里，由本体当子进程起，清单在 Resources/x
@@ -258,10 +522,13 @@ def by_accessory(manifests: dict, accessory: str) -> Optional[dict]:
 
 
 def run_command(manifest: dict, name: str, fill: dict, timeout: float = 30) -> subprocess.CompletedProcess:
-    """用配件自带的 Python 跑清单里的命令。环境只给 PATH、HOME，并设 PYTHONDONTWRITEBYTECODE=1。"""
+    """用配件自带的 Python 跑清单里的命令。环境只给 PATH、HOME，并设 PYTHONDONTWRITEBYTECODE=1。
+    单独安装的配件核过签名以后包变过（signature_unchanged）就不跑，抛 OSError（卸载时记进 errors）。"""
     args = manifest.get("commands", {}).get(name)
     if not args:
         raise KeyError(name)
+    if not signature_unchanged(manifest):      # 核过签名以后包被换过、包里有文件变过：不跑（和起空闲任务之前同一个检查）
+        raise OSError(f"{manifest.get('accessory')} 的包在核过签名以后变过，不跑它的命令")
     py = os.path.join(manifest["_app"], PYTHON_REL)
     argv = [py] + [a.format(**fill) if isinstance(a, str) else a for a in args]
     env = {"PATH": "/usr/bin:/bin", "HOME": os.path.expanduser("~"), "PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1"}
@@ -461,7 +728,7 @@ def rollback(manifests: dict, accessory: str, previous_dir: Optional[str] = None
     """把配件换回 previous.noindex 里的旧版（issue #12，10-20 定进 beta1）：先核旧版的签名和 bundle id（不运行它），结束现在
     这份的进程（SIGTERM，等一会儿再 SIGKILL；输入法 0.1.7 起收到 SIGTERM 会先报 exiting），两处对调：旧版回原处并登记，现在这份
     进 previous.noindex 并注销（再点一次就换回来）。不动输入源（bundle id 和输入模式没变，不再请求启用，luoke-ime 10-20）。
-    调用方先确认主控认这个旧版本（验证记录），并停掉它的任务。"""
+    调用方先停掉它的任务；配件版本不核，留着的上一版都能换回。"""
     c = next((x for x in rollback_candidates(manifests, previous_dir) if x["accessory"] == accessory), None)
     if not c:
         return {"code": "unsupported", "error": f"{accessory} 没有可以换回的上一版"}

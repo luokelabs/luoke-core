@@ -101,6 +101,7 @@ final class SpawnTests: XCTestCase {
         "Swap.swift",           // 换包：改螺壳.app
         "AppPlacement.swift",   // 拷进「应用程序」、去下载标记：改 .app
         "Updater.swift",        // 升级
+        "HubProcess.swift",     // 主控：在包里，disclaim 了也算螺壳，不 disclaim 授权框才写「螺壳」而不是 python3.12
         "Spawn.swift", "HelperProcess.swift", "Installer.swift",     // 定义和转交 access 的地方
     ]
 

@@ -138,16 +138,17 @@ enum PermissionWindow {
     }
 
     /// enabling：开启应用时，done 是用户点了开启（权限给没给都算开，没给就少做一些）。窗口关了不调。
+    /// skipKeepsOff：这张卡片本身就是在问开不开（升级后补问那张），点「跳过」就是不开：done、第一次都不起
     /// 答开了没有：主窗口里另一张卡片正忙着（正问着系统）时没开、什么都不等（答 false），ready、done 都不会来，调用方自己说一声
     @discardableResult
-    static func show(app: String, id: String, enabling: Bool = false, ready: (() -> Void)? = nil, done: (() -> Void)? = nil) -> Bool {
+    static func show(app: String, id: String, enabling: Bool = false, skipKeepsOff: Bool = false, ready: (() -> Void)? = nil, done: (() -> Void)? = nil) -> Bool {
         guard let item = item(app: app, id: id) else { done?(); return true }
         if isOpen, model?.item == item {
             if let ready { model?.whenReady(ready) }
             if let w = window, w.isVisible { Uninstall.bringFront(w) } else { MainWindow.show() }
             return true
         }
-        let m = PermissionModel(item: item, enabling: enabling, done: done)
+        let m = PermissionModel(item: item, enabling: enabling, skipKeepsOff: skipKeepsOff, done: done)
         m.whenReady(ready)
         // 带主窗口：盖在主窗口上的卡片。用户关掉它（不是点按钮）和原来关窗口一样：不再等，done 不调
         switch MainWindow.present(hostID, title: enabling ? "开启\(item.appName)" : item.title, style: .card,
@@ -208,6 +209,7 @@ struct ExpiringWork {
 final class PermissionModel: ObservableObject {
     let item: PermissionWindow.Item
     let enabling: Bool
+    let skipKeepsOff: Bool
     private var done: (() -> Void)?
     private var timer: Timer?
     private var ranFirst = false
@@ -226,9 +228,10 @@ final class PermissionModel: ObservableObject {
     /// 同意没记下：窗口留着，用户再点一次
     @Published var failed: String?
 
-    init(item: PermissionWindow.Item, enabling: Bool, done: (() -> Void)?) {
+    init(item: PermissionWindow.Item, enabling: Bool, skipKeepsOff: Bool = false, done: (() -> Void)?) {
         self.item = item
         self.enabling = enabling
+        self.skipKeepsOff = skipKeepsOff
         self.done = done
         refresh()
     }
@@ -351,10 +354,18 @@ final class PermissionModel: ObservableObject {
 
     /// 「跳过」「以后再说」「完成」：没同意的不记；应用开启了就起第一次，用不到这一项就少做一些
     func finish() {
+        let after = Self.afterFinish(enabling: enabling, agreed: agreed, skipKeepsOff: skipKeepsOff)
         settled()
-        turnOn()
+        if after.turnOn { turnOn() }
         PermissionWindow.close()
-        if enabling || agreed { firstUse() }
+        if after.firstUse { firstUse() }
+    }
+
+    /// 关卡片时开不开应用、起不起第一次。首次安装里用户已经点过「开启」，跳过的只是这一项权限；
+    /// 升级后补问的那张（skipKeepsOff）点「跳过」就是不开
+    static func afterFinish(enabling: Bool, agreed: Bool, skipKeepsOff: Bool) -> (turnOn: Bool, firstUse: Bool) {
+        if skipKeepsOff && !agreed { return (false, false) }
+        return (true, enabling || agreed)
     }
 }
 

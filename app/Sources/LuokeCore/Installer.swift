@@ -311,6 +311,25 @@ enum Installer {
         return url.lastPathComponent == "\(AppInfo.appName).app" && (url.path.hasPrefix("/Volumes/") || url.path.contains("/AppTranslocation/"))
     }
 
+    /// 交给装好的那份时带上的参数：带着它起来却又在 AppTranslocation 里，说明去下载标记没成，再交一次只会一直重开
+    static let handOffFlag = "--handoff"
+
+    static func handedOffIntoTranslocation(arguments: [String] = CommandLine.arguments,
+                                           path: String = Bundle.main.bundleURL.standardizedFileURL.path) -> Bool {
+        arguments.contains(handOffFlag) && path.contains("/AppTranslocation/")
+    }
+
+    /// 交出去之前去下载标记，核对用的要求：螺壳自己的团队（Developer ID）签的、同一个 bundle id（和换包脚本核新版的同一条）。
+    /// 读不到自己的团队（临时签名的开发版、实验室构建）就是 nil：不去标记，标记还在就落到「请用访达…」的提示
+    static func handOffRequirement(team: String?, identifier: String) -> String? {
+        Swap.requirement(team: team, identifier: identifier, development: false)
+    }
+
+    /// 带着下载标记（只看包本身；没有标记就不用核、不用去，新装那条路拷贝时已经去过）
+    static func hasQuarantine(_ app: URL) -> Bool {
+        getxattr(app.path, "com.apple.quarantine", nil, 0, 0, 0) >= 0
+    }
+
     /// 按文件名预选："安装邮件助手.app" → 清单里 installer 字段相同的配件标识
     static func preselect() -> String? {
         let name = Bundle.main.bundleURL.lastPathComponent
@@ -356,11 +375,31 @@ enum Installer {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { NSApp.terminate(nil) }
             return
         }
-        AppPlacement.open(url, newInstance: true) { _ in NSApp.terminate(nil) }
+        // 命令行 cp 拷进去的带着下载标记，系统每次都把它挪到 AppTranslocation 里跑，又会走到这里：是我们自己签的就先去掉标记。
+        // 只核「签名有效」不够：「应用程序」里一个临时签名、bundle id 写成我们的假包也能过，去了标记它就绕过 Gatekeeper 跑起来
+        DispatchQueue.global().async {
+            if hasQuarantine(url), let req = handOffRequirement(team: CodeSigning.selfTeam, identifier: bid),
+               shell("/usr/bin/codesign", ["--verify", "--deep", "--strict", "-R", req, url.path]) == 0 {
+                shell("/usr/bin/xattr", ["-dr", "com.apple.quarantine", url.path], access: .luoke)
+            }
+            DispatchQueue.main.async {
+                AppPlacement.open(url, newInstance: true, args: [handOffFlag]) { _ in NSApp.terminate(nil) }
+            }
+        }
     }
 
     /// 安装器流程；出错时弹一个框说明，不动已有的东西
     static func run() {
+        if handedOffIntoTranslocation() {
+            NSApp.activate()
+            let a = NSAlert()
+            a.messageText = "请用访达把「\(AppInfo.appName)」拖进「应用程序」"
+            a.informativeText = "这一份螺壳还带着下载标记，系统不让它从「应用程序」里直接运行。在访达里把「\(AppInfo.appName)」拖进「应用程序」（替换原来那份），再从那里打开。"
+            a.addButton(withTitle: "好")
+            a.runModal()
+            NSApp.terminate(nil)
+            return
+        }
         let pre = preselect()
         if let current = installed {
             // 已装着主控：这份安装器更新（清单的 built_at 更大）就升级——换掉主控，再由新主控把引擎、模型更新到清单的版本，

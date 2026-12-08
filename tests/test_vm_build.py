@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -19,7 +20,11 @@ case $cmd in
         printf '%s{"name":"%s","status":"%s"}' "$sep" "$n" "$(cat $s)"; sep=,; done; echo ']';;
   clone) echo stopped > $F/state.$2; echo "clone $1 $2" >> $F/calls;;
   set) echo "set $*" >> $F/calls;;
-  run) n=$1; echo running > $F/state.$n
+  run) n=$1
+       left=$(cat $F/limit 2>/dev/null || echo 0)
+       if [ "$left" -gt 0 ]; then echo $((left - 1)) > $F/limit; echo "run-limit $n" >> $F/calls
+         echo "Error: The number of virtual machines exceeds the limit" >&2; exit 1; fi
+       echo running > $F/state.$n
        for a in "$@"; do case $a in *:ro) job=${a%:ro};; */out) out=$a;; esac; done
        echo "run $n holds=$(ls $F/work/*.hold 2>/dev/null | wc -l | tr -d ' ')" >> $F/calls
        ls $job/src > $F/srcs
@@ -51,17 +56,20 @@ class VMBuildTest(unittest.TestCase):
         with open(f"{t}/lume", "w") as f:
             f.write(FAKE_LUME)
         os.chmod(f"{t}/lume", 0o755)
+        with open(f"{t}/ps", "w") as f:            # 假的 ps：整机的进程表在 ps.out 里，默认没有 VM 进程
+            f.write(f"#!/bin/sh\ncat {t}/ps.out 2>/dev/null\n")
+        os.chmod(f"{t}/ps", 0o755)
         self.lab = f"{t}/lab.json"
         self.write_lab({"enabled": True, "work_dir": f"{t}/work", "clamav_db": f"{t}/db"})
-        self.saved = (V.LUME, dict(V.ENV), V.lab_config.PATH, os.environ.get("HOME"), V.time.sleep)
-        V.LUME = f"{t}/lume"
+        self.saved = (V.LUME, dict(V.ENV), V.lab_config.PATH, os.environ.get("HOME"), V.time.sleep, V.PS)
+        V.LUME, V.PS = f"{t}/lume", f"{t}/ps"
         V.lab_config.PATH = self.lab          # lab_config 在导入时就定了路径
         V.ENV.update(FAKE=t, FAKE_RC="0")
         os.environ["HOME"] = f"{t}/home"
         V.time.sleep = lambda s: None
 
     def tearDown(self):
-        V.LUME, env, V.lab_config.PATH, home, V.time.sleep = self.saved
+        V.LUME, env, V.lab_config.PATH, home, V.time.sleep, V.PS = self.saved
         V.ENV.clear()
         V.ENV.update(env)
         if home is None:
@@ -214,6 +222,65 @@ class VMBuildTest(unittest.TestCase):
         self.assertIn("2 台", str(e.exception))
         os.remove(f"{self.t}/state.cijob-b")
         V.wait_for_slot(max_wait=0)
+
+    VZ = "/System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine"
+
+    def host_procs(self, *owners):
+        with open(f"{self.t}/ps.out", "w") as f:
+            f.write("root /sbin/launchd\nqa /usr/libexec/com.apple.Virtualization.VirtualMachineHelper\n")    # 不算
+            for u in owners:
+                f.write(f"{u} {self.VZ}\n")
+
+    def test_counts_vms_of_other_accounts(self):
+        """lume ls 只看得见本账户的：整机的 VM 进程更多时按进程数算（internal-1204：别的账户的 VM 看不见，撞上上限）"""
+        with open(f"{self.t}/state.cijob-a", "w") as f:
+            f.write("running")
+        self.host_procs("luoke-release", "qa")
+        self.assertEqual(V.running_vms()[0], 2)
+        with self.assertRaises(V.Stop) as e:
+            V.wait_for_slot(max_wait=0)
+        self.assertIn("2 台", str(e.exception))
+        self.assertIn("qa 1", str(e.exception))
+        self.host_procs("luoke-release")
+        V.wait_for_slot(max_wait=0)
+        self.host_procs()                       # 进程表里看不到、lume 说在跑：照 lume 的算
+        os.remove(f"{self.t}/state.cijob-a")
+        for n in ("cijob-a", "cijob-b"):
+            with open(f"{self.t}/state.{n}", "w") as f:
+                f.write("running")
+        self.assertEqual(V.running_vms()[0], 2)
+
+    def test_ps_failure_falls_back_to_lume(self):
+        V.PS = f"{self.t}/no-ps"
+        self.assertEqual(V.host_vm_owners(), [])
+        V.wait_for_slot(max_wait=0)
+
+    def test_vm_limit_at_start_waits_and_retries(self):
+        """lume run 撞上台数上限：不是编失败，回去等空位再起同一台（不重新克隆），直到起来"""
+        with open(f"{self.t}/limit", "w") as f:
+            f.write("2")
+        waits = []
+        real = V.wait_for_slot
+        with unittest.mock.patch.object(V, "wait_for_slot", lambda max_wait=V.MAX_WAIT, poll=15: (waits.append(max_wait), real(max_wait, poll))):
+            V.build_search(f"{self.t}/acc", f"{self.t}/stage")
+        c = self.calls()
+        self.assertEqual(c.count("run-limit "), 2)
+        self.assertEqual(c.count("clone "), 1)
+        self.assertIn("holds=1", c)                 # 第三次起来了
+        self.assertEqual(len(waits), 3)              # 开始一次，撞上两次各回去等一次
+        self.assertTrue(all(w <= V.MAX_WAIT for w in waits[1:]))
+        self.assertIn("delete reljob-", c)
+
+    def test_vm_limit_retries_are_bounded(self):
+        with open(f"{self.t}/limit", "w") as f:
+            f.write("99")
+        with unittest.mock.patch.object(V, "MAX_WAIT", 0):
+            with self.assertRaises(V.Stop) as e:
+                V.build_search(f"{self.t}/acc", f"{self.t}/stage")
+        self.assertIn("上限", str(e.exception))
+        self.assertEqual(self.calls().count("run-limit "), 1)
+        self.assertIn("delete reljob-", self.calls())
+        self.assertEqual([f for f in os.listdir(f"{self.t}/work") if f.endswith(".hold")], [])
 
     def test_core_is_git_archive_of_head(self):
         repo = f"{self.t}/core"

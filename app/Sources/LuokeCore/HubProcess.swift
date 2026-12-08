@@ -97,14 +97,16 @@ final class HubProcess {
         args.append("--parent-watch")   // 本体没了（哪怕被 kill），主控几秒内自己退出并停掉引擎
         if AppInfo.isLab { args.append("--lab") }
         if AppInfo.isLab && AppInfo.usesRealData { args.append("--real-data") }     // 开发实例：实验室构建，但用真实数据、装到真实的位置
-        // disclaim：主控在包里，自己照样算螺壳；挡的是它起的包外程序（引擎等，那边由主控再 disclaim 一次，见 Spawn.swift）
-        let p = Spawn.process(AppInfo.python, args)
+        // 不 disclaim：主控在包里，disclaim 了在授权上照样算螺壳（Spawn.swift），只是系统的授权框改用它自己的名字——
+        // 下载时「允许 "python3.12" 查找本地网络上的设备」就是这么来的。它起的包外程序由它自己 disclaim（luoke_core/spawn.py）
+        let p = Spawn.process(AppInfo.python, args, access: .luoke)
         var env = ["PATH": "/usr/bin:/bin", "HOME": NSHomeDirectory(), "PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1"]
         if let pp = AppInfo.pythonPath { env["PYTHONPATH"] = pp }
         if let lh = ProcessInfo.processInfo.environment["LUOKE_HOME"] { env["LUOKE_HOME"] = lh }
         if let hf = ProcessInfo.processInfo.environment["HF_HOME"] { env["HF_HOME"] = hf }   // 复用本机模型时找自定义位置的 HF 缓存（审查 2026-10-17）
         // 环境目录照实告诉主控：换下来的旧版配件放 <环境目录>/previous.noindex（accessories.py 没给时按正式版的目录算，开发版、实验室会放错地方）
         env["LUOKE_ENV_DIR"] = AppInfo.envDir.path
+        UILanguage.add(to: &env)            // 主控起来以后照 settings 里本体说的（LuokeCoreApp.refresh 核对），这个只是开头的值
         // 复用本机模型的位置（开发实例从本机在用的螺壳的模型克隆，只读、不占空间）：和别的覆盖一样只有开发时认
         if let roots = AppInfo.devEnvironment("LUOKE_LOCAL_MODEL_ROOTS") { env["LUOKE_LOCAL_MODEL_ROOTS"] = roots }
         p.environment = env

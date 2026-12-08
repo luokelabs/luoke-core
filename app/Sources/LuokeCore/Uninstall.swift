@@ -69,6 +69,18 @@ enum Uninstall {
         }
     }
 
+    /// 结束从这个 .app 起的进程（核不过的那一份用：它清单里的 bundle id 可能是冒用正版的，不能按 bundle id 找）。最多等 8 秒，别在主线程上调
+    static func terminate(appAt app: URL) {
+        let want = app.resolvingSymlinksInPath().path
+        let apps = NSWorkspace.shared.runningApplications.filter { $0.bundleURL?.resolvingSymlinksInPath().path == want }
+        apps.forEach { $0.terminate() }
+        var deadline = Date().addingTimeInterval(5)
+        while Date() < deadline, apps.contains(where: { !$0.isTerminated }) { Thread.sleep(forTimeInterval: 0.2) }
+        apps.filter { !$0.isTerminated }.forEach { $0.forceTerminate() }
+        deadline = Date().addingTimeInterval(3)
+        while Date() < deadline, apps.contains(where: { !$0.isTerminated }) { Thread.sleep(forTimeInterval: 0.2) }
+    }
+
     /// 结束配件的进程：先礼貌退出，等 5 秒，再强制；只按 bundle id 找。退出监听会想重启常驻配件，先压住。
     /// 结束这个 bundle id 的进程，最多等 8 秒（会阻塞：别在主线程上调）。markNoRestart=false 时调用方已经在主线程上记好了"别重启"。
     static func terminate(bundleID: String, markNoRestart: Bool = true) {
@@ -141,6 +153,20 @@ final class UninstallModel: ObservableObject {
         let forgetRecords: Int, forgetNotes: Int     // -1：没得忘（没装螺壳记忆、配件不读写记忆）
         let memoryNeededBy: [String]
         var canForget: Bool { forgetRecords + forgetNotes > 0 }
+        /// 签名核不过、或者重名分不出的那一份（`Accessories.Manifest.problem`）：只删这个 .app，不删数据、不忘记忆、不跑它的命令，
+        /// 不按 bundle id 结束进程（清单里的 bundle id 可能是冒用正版的），按 .app 路径结束
+        var rejected = false
+        /// 主控不认得这一份（还在核、旧版主控按名字找到的是别的一份）：本体自己把这个 .app 移到废纸篓，不经主控
+        var local = false
+    }
+
+    /// 核不过的那一份的计划。主控 dry_run 答的 .app 就是这一份：经主控删（主控只删 .app）；主控没答（「没装」、还在核）、
+    /// 或者答的是别的一份（旧版主控只认名字）：本体自己删。都不带数据、不忘记忆
+    static func rejectedPlan(_ m: Accessories.Manifest, hubAnswer o: [String: Any]?) -> Plan {
+        let mine = m.app.resolvingSymlinksInPath().path
+        let viaHub = (o?["app"] as? String).map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path == mine } ?? false
+        return Plan(accessory: m.accessory, name: m.name, type: m.type, bundleID: m.bundleID, app: m.app.path, data: [],
+                    forgetRecords: -1, forgetNotes: -1, memoryNeededBy: [], rejected: true, local: !viaHub)
     }
     static let all = "*"
 
@@ -163,7 +189,7 @@ final class UninstallModel: ObservableObject {
     init() {
         // 螺壳记忆排最后：别的配件要忘记忆得靠它
         // 记忆在主控里时，~/Applications 里残留的旧螺壳记忆.app 不列（主控不让单独卸，列出来也删不掉；审查 2026-10-17）
-        items = Accessories.installed(includeDisabled: true).filter { !(Memory.bundled && $0.bundleID == Accessories.memoryBundleID) }.sorted { a, b in
+        items = Accessories.installed(includeDisabled: true, includeRejected: true).filter { !(Memory.bundled && $0.bundleID == Accessories.memoryBundleID) }.sorted { a, b in
             (a.bundleID == Accessories.memoryBundleID ? 1 : 0, a.name) < (b.bundleID == Accessories.memoryBundleID ? 1 : 0, b.name)
         }
     }
@@ -185,6 +211,12 @@ final class UninstallModel: ObservableObject {
             var plans: [Plan] = []
             do {
                 for m in list {
+                    if m.problem != nil {       // 核不过的那一份：带上路径，主控只删这个 .app；主控不认得就本体自己删，「卸载全部」不停在它上面
+                        let o = try? HubModel.shared.client.request("POST", "/uninstall",
+                                                                    body: ["accessory": m.accessory, "app": m.app.path, "dry_run": true], timeout: 150).1
+                        plans.append(UninstallModel.rejectedPlan(m, hubAnswer: o))
+                        continue
+                    }
                     let (_, o) = try HubModel.shared.client.request("POST", "/uninstall", body: ["accessory": m.accessory, "dry_run": true], timeout: 150)
                     let f = o["forget"] as? [String: Any]
                     plans.append(Plan(accessory: m.accessory, name: o["name"] as? String ?? m.name, type: o["type"] as? String ?? m.type,
@@ -203,17 +235,23 @@ final class UninstallModel: ObservableObject {
         // 输入法：输入源先停用；停不掉就请用户去移除，再回来点「卸载」
         // macOS 26 起第三方进程停用不了第三方输入法（只有系统设置能改那份列表），调 TISDisableInputSource 只会把本进程缓存改脏：不调，查到就拦
         let canDisable = ProcessInfo.processInfo.operatingSystemVersion.majorVersion < 26
-        for p in plans where p.type == "input-method" {
+        for p in plans where p.type == "input-method" && !p.rejected {
             if canDisable && Uninstall.inputSourceEnabled(bundleID: p.bundleID) { Uninstall.disableInputSource(bundleID: p.bundleID) }
             if Uninstall.inputSourceEnabled(bundleID: p.bundleID) { inputSourceBlocked = p.name; return }
         }
         inputSourceBlocked = nil
         step = .working
         let plans = self.plans, data = deleteData, forget = self.forget, all = isAll
-        for p in plans { Accessories.noRestart.insert(p.bundleID) }      // 主线程上记好"别重启"，后台只管等它们退出
+        for p in plans where !p.rejected { Accessories.noRestart.insert(p.bundleID) }      // 主线程上记好"别重启"，后台只管等它们退出
         queue.async {
             var removed: [String] = [], errors: [String] = []
             for p in plans {
+                if p.rejected {
+                    let r = UninstallModel.removeRejected(p)
+                    removed += r.removed
+                    errors += r.errors.map { p.name + "：" + $0 }
+                    continue
+                }
                 Uninstall.terminate(bundleID: p.bundleID, markNoRestart: false)
                 let inBody = BundledApps.named(p.accessory)
                 if let inBody { DispatchQueue.main.sync { inBody.stop() } }    // 本体起的，不在 NSRunningApplication 里
@@ -227,7 +265,7 @@ final class UninstallModel: ObservableObject {
                     if let inBody { DispatchQueue.main.async { inBody.start() } }    // 没记下停用：不起来就再没有入口了
                 }
             }
-            for p in plans where p.type == "input-method" {
+            for p in plans where p.type == "input-method" && !p.rejected {
                 // 删完再核一次：同意列表里还有它，就照实说要去系统设置里移除（不只说"卸载完成"）
                 if Uninstall.inputSourceEnabled(bundleID: p.bundleID) {
                     errors.append("\(p.name)：系统的输入源列表里还有它。请到「系统设置 → 键盘 → 文字输入 → 输入法 → 编辑…」里移除「螺壳」。")
@@ -251,6 +289,28 @@ final class UninstallModel: ObservableObject {
         }
     }
 
+    /// 删核不过的那一份（会阻塞：在后台队列上调）：先按 .app 路径结束里面的进程，再经主控删（主控只删 .app），或者本体自己移到废纸篓
+    static func removeRejected(_ p: Plan) -> (removed: [String], errors: [String]) {
+        let app = URL(fileURLWithPath: p.app)
+        Uninstall.terminate(appAt: app)
+        if !p.local {
+            do {
+                let (_, o) = try HubModel.shared.client.request("POST", "/uninstall",
+                                                                 body: ["accessory": p.accessory, "app": p.app, "data": false, "forget": false], timeout: 300)
+                return (o["removed"] as? [String] ?? [], o["errors"] as? [String] ?? [])
+            } catch {
+                return ([], [(error as? HubError)?.message ?? error.localizedDescription])
+            }
+        }
+        guard app.resolvingSymlinksInPath() != Bundle.main.bundleURL.resolvingSymlinksInPath() else { return ([], ["这是螺壳自己，不删"]) }
+        do {
+            try AppPlacement.trash(app)
+            return ([app.path], [])
+        } catch {
+            return ([], [error.localizedDescription])
+        }
+    }
+
     /// 卸载以后还留着什么、在哪（issue #14：之前完成页只列删了的）。记忆文件归用户、永远不随卸载删除（顶层 ADR 0014）。
     static func keptItems(plans: [Plan], deletedData: Bool, forgot: Bool, all: Bool) -> [String] {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
@@ -260,7 +320,7 @@ final class UninstallModel: ObservableObject {
             if !deletedData { out += p.data.map { "\(short($0))：\(p.name) 的数据，重新安装后接着用" } }
             if p.canForget && !forgot { out.append("记忆里 \(p.name) 写的 \(p.forgetRecords) 条记录、\(p.forgetNotes) 条理解") }
         }
-        if plans.contains(where: { $0.type == "input-method" }) {
+        if plans.contains(where: { $0.type == "input-method" && !$0.rejected }) {
             // luoke-ime#15：同一个登录会话里卸了再装，系统的输入法服务常常还绑着旧副本
             out.append("以后要重装螺壳输入法：先清空废纸篓、注销并重新登录一次，更稳")
         }
@@ -372,7 +432,7 @@ struct UninstallView: View {
                 .padding(.bottom, 12)
             }
             VStack(spacing: 10) {
-                ForEach(m.plans, id: \.accessory) { p in
+                ForEach(Array(m.plans.enumerated()), id: \.offset) { _, p in     // 重名的两份名字一样：按次序认
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 10) {
                             LKAppIcon(accessory: p.accessory, size: 28)

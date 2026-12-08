@@ -433,4 +433,50 @@ final class SwapTests: XCTestCase {
         XCTAssertEqual(marker(l.prev), "old")
         XCTAssertFalse(FileManager.default.fileExists(atPath: l.staged.path))
     }
+
+    /// 不要密码那条路也按要求核：暂存处换成别人签的 .app（签名本身有效）、换成链接，都不换
+    func testUserPathRefusesOtherAppsAndLinks() throws {
+        let l = try layout()
+        try makeApp(l.target, marker: "old")
+        try makeApp(l.staged, marker: "evil", identifier: "com.example.other")
+        var r = try swap(l, current: l.target, admin: false)
+        XCTAssertFalse(r.ok, r.log)
+        XCTAssertTrue(r.why.contains("签名不对"), r.why)
+        XCTAssertEqual(marker(l.target), "old")
+
+        try? FileManager.default.removeItem(at: l.staged)
+        try? FileManager.default.removeItem(at: l.result)
+        let elsewhere = dir.appendingPathComponent("elsewhere.app")
+        try makeApp(elsewhere, marker: "linked")
+        try FileManager.default.createSymbolicLink(at: l.staged, withDestinationURL: elsewhere)
+        r = try swap(l, current: l.target, admin: false)
+        XCTAssertFalse(r.ok, r.log)
+        XCTAssertEqual(marker(l.target), "old")
+    }
+
+    // MARK: 换包没成，下次启动怎么说
+
+    /// 系统挡住了搬旧版（「App 管理」不让替换已装的螺壳时，mv 报的就是 Operation not permitted；这里用 uchg 造同一个错）：
+    /// 什么都没换，结果里的原因让下次启动的卡片认出是「App 管理」，给打开那一页设置的按钮
+    func testBlockedSwapIsToldAsAppManagement() throws {
+        let l = try layout()
+        try makeApp(l.target, marker: "old")
+        try makeApp(l.staged, marker: "new")
+        try run("/usr/bin/chflags", ["uchg", l.target.path])
+        defer { _ = try? run("/usr/bin/chflags", ["nouchg", l.target.path]) }
+        let r = try swap(l, current: l.target, admin: false)
+        XCTAssertFalse(r.ok, r.log)
+        XCTAssertEqual(marker(l.target), "old")
+        let m = UpgradeNotDone.message(r.why)
+        XCTAssertTrue(m.askSettings, r.why)
+        XCTAssertTrue(m.text.contains("App 管理"), m.text)
+        XCTAssertTrue(m.text.hasSuffix("原来的螺壳照常能用。"), m.text)
+    }
+
+    /// 别的原因照原样说，不给设置按钮
+    func testOtherSwapFailuresKeepTheirReason() {
+        let m = UpgradeNotDone.message("换不上新版（No space left on device），旧版已放回")
+        XCTAssertFalse(m.askSettings)
+        XCTAssertEqual(m.text, "换不上新版（No space left on device），旧版已放回。原来的螺壳照常能用。")
+    }
 }

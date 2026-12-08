@@ -3,7 +3,7 @@
 
     python3 tools/release.py --release 2026-10-20 [--stage eval,diff,recipe,engine,manifest,build,sign,dmg] [--notarize]
         [--github <账号>/<仓库>] [--modelscope <组织或账号>] [--huggingface <组织或账号>] [--prev <上一个发布号>] [--tiers 16,32,128] [--tasks a,b]
-        [--template recipes/dev.json] [--model-source ~/.omlx/models] [--engine-app /Applications/oMLX.app]
+        [--template recipes/dev.json] [--model-source ~/.omlx/models] [--engine-app /Applications/oMLX.app] [--engine-bin <luoke-engine>]
         [--ime-corpus <语料.tsv>] [--accept] [--yes]
 
 各阶段（默认全部按顺序跑，--stage 只跑其中几个；后面的阶段读前面阶段留下的文件）：
@@ -14,7 +14,15 @@
             汇总写 releases/<发布号>/evidence/<任务>.<组合>.json；配件评测程序的逐条结果经 --out / --result 直接写进 evidence/raw/
             （命令里的 {raw}；语料不进来，配件的工作区也不留东西）。
             每格的起止和其中加载模型的秒数、每档实验室实例起来的用时记在 evidence/timing-<档>.jsonl（tools/release_report.py 读成报告）。
+            实验室配置里有 gpu_lock（本机共用的 GPU 锁工具）时，开评前替这个进程拿锁、不等：空着就拿上，被别人拿着也照评（出版优先），
+            把持有者记进 timing-<档>.jsonl，报告里写明这段用时不可比；评完再看一眼锁，中途到点失效或被人拿走也照样记。
+            不调 release：锁跟着进程，评完退出就失效。
+            配方的引擎是螺壳引擎（luoke-engine-<版本>）时，评的是这一版编好、要打进主控的那份（--engine-bin，或 --repo luoke-engine=
+            <冻结的引擎源码> 在这里现编）：旁边的 built.json 要说它是按配方钉的提交编的，--version 要等于配方的版本；实验室实例起它
+            （主控的 --bundled-engine），serve 开关照配方的 engine.serve_args。证据里引擎记成 luoke-engine-<版本> 加钉的提交。
   diff      和上一个发布的汇总比：硬性条目零回退、总分不低于底线、不低于上次减容差、"支持"变"不支持"算回退。写 diff.md；
+            上一版和这一版不是同一种引擎（oMLX ↔ 螺壳引擎）的格子照样比总分：降过容差算回退，原因里写明引擎换了，看过报告加 --accept 放行；
+            升了照常放行。报告开头写明引擎换了；硬性条目、底线照常判。
             有不过的就停下（硬性条目没过或低于底线：不能发；只是回退：看过报告后加 --accept 放行）。
             硬性条目按档算（V1 §7）：一个任务在某档没过、别的档过了 → 配方里只在过的档支持它，不挡发布（上次那档支持的才算回退）；
             所有档都没过才是不能发。
@@ -38,6 +46,7 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import glob
 import json
 import os
@@ -61,7 +70,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import support  # noqa: E402  任务 × 档的支持台账
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 import minos_check  # noqa: E402  发布前核对每一项里 Mach-O 的最低 macOS
+import model_files  # noqa: E402  出清单前核对模型目录里只有认识的文件
 import vm_build  # noqa: E402  实验室配置开了就在一次性 VM 里编
+import lab_config  # noqa: E402  本机的 GPU 锁工具在哪（不进公开的树）
 
 PY = "/usr/bin/python3"
 SH_ENV = dict(os.environ, LANG="en_US.UTF-8", LC_ALL="en_US.UTF-8")   # shell 脚本里有中文：没有 UTF-8 locale 时 bash 会把 $var 后面的中文标点当变量名
@@ -256,11 +267,13 @@ def summarize_mem_topics(result: dict) -> dict:
 def summarize_scan_task(result: dict) -> dict:
     """luoke-scan bench/run_eval.py --task <任务>：一次只跑一个任务，tasks 里就这一项。硬性条目 = hard_passed 等于 hard_total
     （一次都不能错）且没有没跑成的；总分 = 过了的条数（score / total）；提示词版本和哈希、没跑成的条数在 detail 里。
-    它的 machine 是一行字（不是 machine_summary 那样的 dict），放进 detail，不盖掉评测这一步记的机器。"""
+    它的 machine 是一行字（不是 machine_summary 那样的 dict），放进 detail，不盖掉评测这一步记的机器。
+    结果里单出的百分比（以前 skills 的 fits_rate，luoke-scan#272）也在 detail 里，评测表的 detail_tolerance 拿它和上次比。"""
     (t,) = result["tasks"].values()
     return {"hard_ok": t["hard_passed"] == t["hard_total"] and not t.get("not_run"), "score": t["score"], "score_max": t["total"],
             "n": t["total"], "latency": {"seconds_median": t.get("seconds_median")},
-            "detail": {**{k: t.get(k) for k in ("hard_passed", "hard_total", "not_run", "repeat", "prompt_version", "prompt_sha256", "evalset_version")},
+            "detail": {**{k: t.get(k) for k in ("hard_passed", "hard_total", "not_run", "repeat", "prompt_version", "prompt_sha256", "evalset_version",
+                                                "fits_rate")},
                        "machine_reported": result.get("machine")},
             "evalset_sha256": t.get("evalset_sha256"), "date": result.get("date")}
 
@@ -277,14 +290,18 @@ def summarize_mem_typing(result: dict) -> dict:
 
 
 def summarize_embed_parity(result: dict) -> dict:
-    """tools/embed_parity.py --result：硬性条目 = 参考向量每条余弦都 ≥ 阈值（顶层 ADR 0018）；总分 = 过了几条。
+    """tools/embed_parity.py --result：硬性条目 = 参考向量每条余弦都 ≥ 它的线（顶层 ADR 0018；JPEG 两条 0.998，别的 0.999）；
+    总分 = 过了几条。每条的线读 rows 里的 threshold，旧结果没有就用整份的 threshold。
     请求没成（这一档的嵌入进程起不来、答不上）也是这一档没过，原因在 detail.error。"""
     rows = result.get("rows") or []
     th = float(result.get("threshold") or 0.999)
-    return {"hard_ok": bool(result.get("ok")) and not result.get("error"), "score": sum(1 for r in rows if r["cosine"] >= th),
+    return {"hard_ok": bool(result.get("ok")) and not result.get("error"),
+            "score": sum(1 for r in rows if r["cosine"] >= float(r.get("threshold") or th)),
             "score_max": int(result.get("expected") or len(rows)), "n": int(result.get("expected") or len(rows)),
             "latency": {"ms": result.get("ms")},
-            "detail": {"min_cosine": result.get("min_cosine"), "cosines": {r["name"]: r["cosine"] for r in rows}, "tier": result.get("tier"),
+            "detail": {"min_cosine": result.get("min_cosine"), "cosines": {r["name"]: r["cosine"] for r in rows},
+                       **({"thresholds": {r["name"]: float(r.get("threshold") or th) for r in rows}} if any("threshold" in r for r in rows) else {}),
+                       "tier": result.get("tier"),
                        "vector_space": result.get("vector_space"), "media": result.get("media"), "error": result.get("error")},
             "evalset_sha256": result.get("vectors_sha256")}
 
@@ -441,7 +458,7 @@ def timing_since(start: float, hub_log: str, pos: int) -> dict:
 
 def note_timing(evidence_dir: str, tier: str, entry: dict) -> None:
     """记一段用时，一行一段：kind 是 hub（实验室主控起来，含引擎启动、底座加载、冒烟检查）或 cell（一格评测，没评成、
-    没进展停掉的也记）。续跑接着往后写。.jsonl：load_evidence 不当证据读；远端评的由 internal_build 的 merge_remote 跟着拿回来。"""
+    没进展停掉的也记）；另有 gpu_lock（开评前拿 GPU 锁的结果，不是一段用时）。续跑接着往后写。.jsonl：load_evidence 不当证据读；远端评的由 internal_build 的 merge_remote 跟着拿回来。"""
     with open(os.path.join(evidence_dir, f"timing-{tier}.jsonl"), "a", encoding="utf-8") as f:
         f.write(json.dumps(dict(entry, tier=str(tier)), ensure_ascii=False) + "\n")
 
@@ -556,12 +573,34 @@ def unreadable_on_cells(cur: dict, prev_led: dict, evals: dict) -> list:
     return out
 
 
+def engine_of(d: Optional[dict]) -> str:
+    """证据评的是哪个引擎，写成一句：螺壳引擎带上钉的提交（"螺壳引擎 0.1.2（2eba5b7）"），oMLX 是 "oMLX 0.7.2"。"""
+    v = str((d or {}).get("engine_actual") or (d or {}).get("engine") or "")
+    if v.startswith(LUOKE_ENGINE):
+        c = str((d or {}).get("engine_commit") or "")
+        return f"螺壳引擎 {v[len(LUOKE_ENGINE):]}" + (f"（{c[:7]}）" if c else "")
+    return v.replace("omlx-", "oMLX ") or "不明"
+
+
+def luoke_engine_evidence(d: dict) -> bool:
+    return str(d.get("engine_actual") or d.get("engine") or "").startswith(LUOKE_ENGINE)
+
+
+def engine_switch(prev: Optional[dict], cur: dict) -> str:
+    """上一版和这一版这一格评的不是同一种引擎（oMLX ↔ 螺壳引擎）：答 "上一版的 → 这一版的"；同一种（或没有上一版）答空串。
+    换了一种引擎照样比总分（很多任务的底线是 0 或没有，不比就挡不住大跌）：降过容差算回退，原因里写明引擎换了，看过报告加 --accept 放行。"""
+    if not prev or luoke_engine_evidence(prev) == luoke_engine_evidence(cur):
+        return ""
+    return f"{engine_of(prev)} → {engine_of(cur)}"
+
+
 def judge(cur: dict, prev: Optional[dict], spec: dict) -> dict:
     """一条任务×组合的结论：pass / regression（看过报告可放行）/ fail（不能发）。"""
     reasons = []
     verdict = "pass"
     if unreadable(prev):
         prev = None          # 上一版这一格读不到结果：没有可比的总分
+    switched = engine_switch(prev, cur)
     if not cur.get("hard_ok"):
         verdict = "fail"
         reasons.append("硬性条目没过" + ("（上次过了，回退）" if prev and prev.get("hard_ok") else ""))
@@ -581,14 +620,25 @@ def judge(cur: dict, prev: Optional[dict], spec: dict) -> dict:
             verdict = "fail"
             reasons.append(f"{k} {detail[k]} 超过上限 {v}")
     same_set = prev is not None and (prev.get("evalset") or {}).get("sha256") == (cur.get("evalset") or {}).get("sha256")
+    if switched:
+        reasons.append(f"引擎换了（{switched}）")
     if prev and not same_set and (prev.get("evalset") or cur.get("evalset")):
         reasons.append("题集换过了，总分不和上次比")
     elif prev:
+        if not switched and luoke_engine_evidence(cur) and engine_of(prev) != engine_of(cur):
+            reasons.append(f"引擎 {engine_of(prev)} → {engine_of(cur)}（同一种引擎，照常比总分）")
         tol = spec.get("tolerance", 0)
         if cur["score"] < prev["score"] - tol:
             if verdict == "pass":
                 verdict = "regression"
-            reasons.append(f"总分 {cur['score']} 比上次 {prev['score']} 低，超过容差 {tol}")
+            reasons.append(f"总分 {cur['score']} 比上次 {prev['score']} 低，超过容差 {tol}" +
+                           ("（引擎换了：看过 diff.md 确认是引擎的差别，再加 --accept 放行）" if switched else ""))
+        prev_detail = prev.get("detail") or {}
+        for k, v in (spec.get("detail_tolerance") or {}).items():   # 分项和上次比（没有绝对底线，掉多了算回退）
+            if detail.get(k) is not None and prev_detail.get(k) is not None and detail[k] < prev_detail[k] - v:
+                if verdict == "pass":
+                    verdict = "regression"
+                reasons.append(f"{k} {detail[k]} 比上次 {prev_detail[k]} 低，超过容差 {v}")
         if prev.get("params") != cur.get("params") and verdict == "pass":
             reasons.append("任务参数和上次不同（不算回退，提醒）")
     return {"verdict": verdict, "reasons": reasons}
@@ -627,11 +677,14 @@ def diff_report(release: str, prev_release: Optional[str], cur: dict, prev: dict
              "| 任务 | 模型 | 档 | 本次 | 上次 | 这一遍 | 结论 |", "|---|---|---|---|---|---|---|"]
     worst = "pass"
     rank = {"pass": 0, "regression": 1, "fail": 2}
+    switches: set = set()
     for (task, key, tier), c in sorted(cur.items()):
         model = c["model"]
         p = prev.get((task, key, tier)) or next((v for (t, _k, _tier), v in prev.items() if t == task and v["model"] == model and _tier == tier), None)
         if unreadable(p):
             p = None          # 上一版这一格读不到结果：不当基线
+        if engine_switch(p, c):
+            switches.add(engine_switch(p, c))
         j = judge(c, p, evals.get(task, {}))
         verdict = "regression" if j["verdict"] == "regression" else "pass"     # 没过（fail）的由台账关掉这一档，不挡出版
         worst = max(worst, verdict, key=lambda v: rank[v])
@@ -640,6 +693,9 @@ def diff_report(release: str, prev_release: Optional[str], cur: dict, prev: dict
         mark = {"pass": "过" if j["verdict"] != "fail" else "没过", "regression": "回退"}[verdict]
         lines.append(f"| {task} | {model} | {', '.join(c['tiers'])} | {c['score']}/{c['score_max']} | "
                      f"{(str(p['score']) + '/' + str(p['score_max'])) if p else '—'} | {mark} | {'；'.join(j['reasons'])} |")
+    if switches:
+        lines[1:1] = ["", f"引擎换了（{'；'.join(sorted(switches))}）：这些格子的总分照样和上一版比，降过容差算回退，"
+                          "看过报告确认是引擎的差别再加 --accept 放行；硬性条目、底线和支持台账照常判。"]
     lines += ["", "## 支持台账（哪一档开着）", "", "| 任务 | 档 | 上一版 | 这一版 | 理由 |", "|---|---|---|---|---|"]
     for task in sorted(led):
         for tier in sorted(led[task], key=int):
@@ -689,11 +745,33 @@ def machine_summary() -> dict:
     return {"chip": chip, "mem_gb": round(machine.mem_gb()), "macos": ver}
 
 
+def model_sources(recipe: Recipe, model_source: str) -> dict:
+    """配方里每个模型在 --model-source 下的目录（先找 source，再找 dir）；找不到的不列。"""
+    out = {}
+    for name, m in recipe.models.items():
+        src = next((os.path.join(model_source, c) for c in (m.get("source"), m.get("dir")) if c and os.path.isdir(os.path.join(model_source, c))), None)
+        if src:
+            out[name] = src
+    return out
+
+
+def check_model_dirs(srcs: dict, what: str) -> dict:
+    """核对模型目录（tools/model_files.py），有问题的一次列全再停。返回各目录核对时读过的 JSON 的摘要（model_files.drift 用）。"""
+    bad, digests = {}, {}
+    for name, src in srcs.items():
+        bad[name], digests[name] = model_files.inspect(src)
+    if any(bad.values()):
+        die(f"这些模型目录不能{what}：\n" + "\n".join(f"  {name}（{srcs[name]}）：\n    " + "\n    ".join(b) for name, b in bad.items() if b) +
+            "\n模型目录只收 tools/model_files.py 名单里的文件：多出来的先删掉；确实要带的，在名单里加上并写明来由")
+    return digests
+
+
 class LabHub:
     """评测用的实验室实例：自己的环境目录、自己的 socket，只停自己起的进程。"""
 
-    def __init__(self, paths: Paths, recipe_path: str, recipe: Recipe, tier: str, model_source: str):
+    def __init__(self, paths: Paths, recipe_path: str, recipe: Recipe, tier: str, model_source: str, engine_bin: str = ""):
         self.recipe_path, self.recipe, self.tier, self.model_source = recipe_path, recipe, tier, model_source
+        self.engine_bin = engine_bin      # 螺壳引擎的配方：这一版编好的 luoke-engine（eval_engine）；oMLX 的是空串，照配方 engine.app 起
         self.env = os.path.join(paths.out, "lab", tier)
         self.models = os.path.join(self.env, "models")
         sock = os.path.join(self.env, "run", "hub.sock")
@@ -707,15 +785,11 @@ class LabHub:
 
     def _link_models(self) -> None:
         os.makedirs(self.models, exist_ok=True)
-        for name, m in self.recipe.models.items():
-            for cand in (m.get("source"), m.get("dir")):
-                src = os.path.join(self.model_source, cand) if cand else None
-                if src and os.path.isdir(src):
-                    dst = os.path.join(self.models, m["dir"])
-                    if os.path.islink(dst) or os.path.exists(dst):
-                        os.remove(dst) if os.path.islink(dst) else shutil.rmtree(dst)
-                    os.symlink(src, dst)
-                    break
+        for name, src in model_sources(self.recipe, self.model_source).items():
+            dst = os.path.join(self.models, self.recipe.models[name]["dir"])
+            if os.path.islink(dst) or os.path.exists(dst):
+                os.remove(dst) if os.path.islink(dst) else shutil.rmtree(dst)
+            os.symlink(src, dst)
 
     def start(self) -> dict:
         t0, pos = time.time(), log_size(self.hub_log)
@@ -725,6 +799,9 @@ class LabHub:
             os.remove(self.sock)      # 自己环境目录里的旧 socket
         cmd = [PY, "-B", "-m", "luoke_core", "serve", "--lab", "--tier", self.tier, "--recipe", self.recipe_path,
                "--model-dir", self.models, "--env", self.env, "--socket", self.sock]
+        if self.engine_bin:
+            # 主控只在配方要的正是 luoke-engine-<这个版本> 时用它（Hub.bundled_engine），跟装好的螺壳.app 起引擎一样
+            cmd += ["--bundled-engine", self.engine_bin, "--bundled-engine-version", bundled_engine_version(self.recipe)]
         log = open(self.log_path, "ab")
         self.proc = subprocess.Popen(cmd, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
                                      env={"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": os.path.expanduser("~")})
@@ -763,7 +840,91 @@ class LabHub:
             p.wait(10)
 
 
+GPU_LOCK_FOR = "8h"     # 到点锁就悄悄失效，所以往大里写（17 项、每格最长 1 小时）；正常是评测进程退出时锁就失效，写大了没有代价
+
+
+def gpu_lock_tool() -> str:
+    """实验室配置里的 GPU 锁工具（展开 ~）；没写就是空。"""
+    return os.path.expanduser(lab_config.load().get("gpu_lock") or "")
+
+
+def take_gpu_lock(what: str) -> dict:
+    """替这个进程拿本机共用的 GPU 锁，不等（出版优先）。答 {"state": off | held | contended | error, ...}：
+    off = 实验室配置里没有 gpu_lock 或工具不在（开发机、CI、别的档的测试机）；contended = 被别人拿着，照评，holder 是持有者。
+    锁绑这个进程的 pid，评完进程退出就失效；不调 release（它只核账户不核 pid，同账户的别的进程拿的锁也会被放掉）。
+    锁工具出什么错都不挡出版。"""
+    try:
+        tool = gpu_lock_tool()
+        if not tool:
+            say("GPU 锁：实验室配置里没有 gpu_lock，不拿")
+            return {"state": "off"}
+        if not (os.path.isfile(tool) and os.access(tool, os.X_OK)):
+            say(f"GPU 锁：{tool} 不在，不拿")
+            return {"state": "off"}
+        r = subprocess.run([tool, "acquire", "--pid", str(os.getpid()), "--what", what, "--for", GPU_LOCK_FOR],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+        if r.returncode == 0:
+            say(f"GPU 锁：拿到了（{GPU_LOCK_FOR}，评完这个进程退出就失效）")
+            return {"state": "held"}
+        if r.returncode == 1:       # 被别人拿着：工具在 stderr 写持有者；没写就问一次 status
+            holder = ((r.stderr or "").strip().splitlines() or [""])[-1]
+            if not holder:
+                st = subprocess.run([tool, "status"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+                holder = ((st.stdout or "").strip().splitlines() or ["?"])[0]
+            holder = holder[:300]
+            say(f"GPU 锁在别人手里（{holder}）：出版优先、照评；这段评测的用时数字不能和别的版比")
+            return {"state": "contended", "holder": holder}
+        err = ((r.stderr or "").strip().splitlines() or [f"退出码 {r.returncode}"])[-1][:300]
+        say(f"GPU 锁：工具出错（退出码 {r.returncode}：{err}），照评")
+        return {"state": "error", "error": err}
+    except Exception as e:  # noqa: BLE001  锁出什么错都不挡出版
+        say(f"GPU 锁：没拿成（{type(e).__name__}: {str(e)[:200]}），照评")
+        return {"state": "error", "error": f"{type(e).__name__}: {str(e)[:200]}"}
+
+
+def check_gpu_lock() -> Optional[dict]:
+    """评完时看一眼锁还是不是这个进程的（拿到时才看）：中途到点失效或被人拿走，答 {"state": "lost", "holder": status 那一行}，
+    评测期间有一段别人可能在用 GPU，跟开评时被拿着一样记成用时不可比。还是自己的、看不了（工具出错）答 None，不挡出版。"""
+    try:
+        r = subprocess.run([gpu_lock_tool(), "status"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+        now = ((r.stdout or "").strip().splitlines() or [""])[0][:300]
+        if r.returncode != 0 or not now:
+            say(f"GPU 锁：评完时看不了（退出码 {r.returncode}），不管")
+            return None
+        if now.startswith(f"held by {getpass.getuser()} (pid {os.getpid()})"):
+            return None
+        say(f"GPU 锁：评完时已经不是自己的了（{now}）：这段评测的用时数字不能和别的版比")
+        return {"state": "lost", "holder": now}
+    except Exception as e:  # noqa: BLE001  锁出什么错都不挡出版
+        say(f"GPU 锁：评完时看不了（{type(e).__name__}: {str(e)[:200]}），不管")
+        return None
+
+
+def eval_engine(a, paths: Paths, recipe: Recipe) -> tuple:
+    """配方的引擎是螺壳引擎时评测用的 luoke-engine。给了 --engine-bin 就用它（出版流水线：这一版编好、要打进主控的那份，
+    别的档的评测机上是拷过去的同一份）；没给、给了 --repo luoke-engine=<冻结的源码> 就在这里现编（prepare_bundled_engine，
+    build 阶段接着用这一份）。旁边的 built.json 要说它是按配方钉的提交、这个版本编的，哈希对得上，--version 也要是配方的版本：
+    不然证据说不清评的是哪个引擎。返回 (程序路径, 证据的 engine_actual "luoke-engine-<版本>", 钉的提交, built.json 记的程序 sha256)。"""
+    version, commit = bundled_engine_version(recipe), bundled_engine_commit(recipe)
+    exe = getattr(a, "engine_bin", "") or ""
+    if not exe:
+        src = (getattr(a, "repo_override", None) or {}).get("luoke-engine", "")
+        if not src:
+            die(f"配方的引擎是螺壳引擎 {version}：评测要这一版编好的引擎（--engine-bin），"
+                f"或者用 --repo luoke-engine=<冻结在 {commit[:7]} 的引擎源码> 在这里现编")
+        exe = os.path.join(prepare_bundled_engine(src, version, commit, paths.out), "luoke-engine")
+    exe = os.path.abspath(os.path.expanduser(exe))
+    why = built_engine_problem(exe, version, commit)
+    if why:
+        die(f"评测要跑的螺壳引擎不对（{exe}）：{why}")
+    sha = built_engine_sha256(exe)
+    say(f"评测用螺壳引擎 {version} @ {commit[:7]}（sha256 {sha[:12]}…）：{exe}")
+    return exe, LUOKE_ENGINE + version, commit, sha
+
+
 def stage_eval(a, paths: Paths, recipe: Recipe) -> None:
+    # 评测要把这些目录链进实验室实例、让引擎和工作进程加载：先核对，目录里要跑的代码不能先在出版机器上跑了
+    check_model_dirs(model_sources(recipe, a.model_source), "拿来评测")
     evals = load_evals()
     tasks = [t.strip() for t in a.tasks.split(",")] if a.tasks else list(evals)
     unknown = [t for t in tasks if t not in evals]
@@ -777,17 +938,27 @@ def stage_eval(a, paths: Paths, recipe: Recipe) -> None:
         by_tier.setdefault(run_tier(c["tiers"]), []).append(c)
     say(f"要评 {len(plan)} 个组合：" + "；".join(f"{c['task']} × {c['model']}（{'/'.join(c['tiers'])} GB 档）" for c in plan.values()))
     mach = machine_summary()
-    # 评测跑在哪个引擎上：配方 engine.app 的实际版本必须等于配方写的版本（审查 2026-10-17：负责人把自己的 oMLX 升了，评测跑 0.7.1、记录写 0.7.0）
-    want_eng = str(recipe.engine.get("version") or "")
-    try:
-        with open(os.path.join(recipe.engine.get("app") or "", "Contents", "Info.plist"), "rb") as f:
-            engine_actual = "omlx-" + str(plistlib.load(f).get("CFBundleShortVersionString"))
-    except OSError:
-        die(f"配方的引擎 {recipe.engine.get('app')} 不在")
-    if engine_actual != want_eng:
-        die(f"评测要跑的引擎是 {engine_actual}，配方写的是 {want_eng}：对不上就不评")
+    engine_bin, engine_commit, engine_sha = "", "", ""
+    if bundled_engine_version(recipe):
+        engine_bin, engine_actual, engine_commit, engine_sha = eval_engine(a, paths, recipe)
+    else:
+        if getattr(a, "engine_bin", ""):
+            die("给了 --engine-bin，但配方的引擎不是螺壳引擎（luoke-engine-<版本>）：评测不用它")
+        # 评测跑在哪个引擎上：配方 engine.app 的实际版本必须等于配方写的版本（审查 2026-10-17：负责人把自己的 oMLX 升了，评测跑 0.7.1、记录写 0.7.0）
+        want_eng = str(recipe.engine.get("version") or "")
+        try:
+            with open(os.path.join(recipe.engine.get("app") or "", "Contents", "Info.plist"), "rb") as f:
+                engine_actual = "omlx-" + str(plistlib.load(f).get("CFBundleShortVersionString"))
+        except OSError:
+            die(f"配方的引擎 {recipe.engine.get('app')} 不在")
+        if engine_actual != want_eng:
+            die(f"评测要跑的引擎是 {engine_actual}，配方写的是 {want_eng}：对不上就不评")
+    lock = take_gpu_lock(f"luoke release eval {paths.release} ({'/'.join(sorted(by_tier, key=int))} GB)")
+    if lock["state"] != "off":
+        for tier in by_tier:        # 报告按档读：每一档都记一条
+            note_timing(paths.evidence, tier, dict(lock, kind="gpu_lock", t=time.time()))
     for tier in sorted(by_tier, key=int):
-        hub = LabHub(paths, a.template, recipe, tier, a.model_source)
+        hub = LabHub(paths, a.template, recipe, tier, a.model_source, **({"engine_bin": engine_bin} if engine_bin else {}))
         st = hub.start()
         note_timing(paths.evidence, tier, dict(hub.ready, kind="hub", base=st.get("base")))
         try:
@@ -856,7 +1027,9 @@ def stage_eval(a, paths: Paths, recipe: Recipe) -> None:
                                        for dep in spec.get("depends") or []},
                        "combo": {"key": c["key"], "model": c["model"], "base": c["base"], "tiers": c["tiers"], "params": c["params"]},
                        "tier_run": tier, "hub_version": HUB_VERSION, "recipe_template": recipe.version,
-                       "engine": recipe.engine.get("version"), "base_loaded": st.get("base"),
+                       "engine": recipe.engine.get("version"), **({"engine_commit": engine_commit} if engine_commit else {}),
+                       **({"engine_sha256": engine_sha} if engine_sha else {}),     # 评的是哪一份程序：build 阶段核打进去的是不是它
+                       "base_loaded": st.get("base"),
                        "date": time.strftime("%Y-%m-%d"), "machine": mach, "hard": spec.get("hard"),
                        "evalset": {"path": os.path.relpath(evalset_path, repo) if evalset_path.startswith(repo) else os.path.basename(evalset_path),
                                    "sha256": summ.pop("evalset_sha256", None) or download.sha256_file(evalset_path)},   # 评测程序自己算的题集哈希优先
@@ -878,6 +1051,12 @@ def stage_eval(a, paths: Paths, recipe: Recipe) -> None:
                 say(f"{c['task']}：{rec['score']}/{rec['score_max']}，硬性条目{'过' if rec['hard_ok'] else '没过'} → {os.path.relpath(out, ROOT)}")
         finally:
             hub.stop()
+    lost = check_gpu_lock() if lock["state"] == "held" else None
+    if lost:
+        for tier in by_tier:
+            note_timing(paths.evidence, tier, dict(lost, kind="gpu_lock", t=time.time()))
+    if lock["state"] == "contended":     # 再说一遍：内部版的构建日志只留评测输出的末尾（复测的证据目录评完就删，只有日志里有）
+        say(f"评测期间 GPU 锁在别人手里（{lock['holder']}）：这次的用时数字不能和别的版比")
 
 
 # ---- 差异报告、配方 -----------------------------------------------------------------------------------------
@@ -1285,13 +1464,17 @@ def stage_manifest(a, paths: Paths) -> None:
     for t in tiers:
         asg = recipe.assignment.get(t) or {}
         needed += ([asg["base"]] if asg.get("base") else []) + list((asg.get("special") or {}).values())
+    found, srcs = model_sources(recipe, a.model_source), {}
+    for name in dict.fromkeys(needed):
+        if name not in found:
+            m = recipe.models[name]
+            die(f"模型目录里没有 {name}（{m.get('source') or m['dir']}），--model-source {a.model_source}")
+        srcs[name] = found[name]
+    digests = check_model_dirs(srcs, "出清单")      # 先全部核对再算哈希：大模型算一遍要好几分钟
     items = {}
     local = False
-    for name in dict.fromkeys(needed):
+    for name, src in srcs.items():
         m = recipe.models[name]
-        src = next((os.path.join(a.model_source, c) for c in (m.get("source"), m["dir"]) if c and os.path.isdir(os.path.join(a.model_source, c))), None)
-        if not src:
-            die(f"模型目录里没有 {name}（{m.get('source') or m['dir']}），--model-source {a.model_source}")
         if a.url_base and not (a.modelscope or a.huggingface):     # 测试托管时模型也给了真实地址的，照真实地址下
             item = download.make_item_from_dir(src, name, "model", r["recipe_version"], a.url_base.rstrip("/") + "/models/" + urllib.parse.quote(m["dir"]))
         elif a.modelscope or a.huggingface:
@@ -1301,6 +1484,9 @@ def stage_manifest(a, paths: Paths) -> None:
         else:
             local = True
             item = download.make_item_from_dir(src, name, "model", r["recipe_version"], "file://" + os.path.abspath(src))
+        changed = model_files.drift(item, digests[name])      # 核对和算哈希是两遍读盘：中间目录被改了就不出
+        if changed:
+            die(f"{name} 的模型目录在核对之后变了，不出清单（{src}）：\n  " + "\n  ".join(changed))
         item["license"] = m.get("license")
         items[name] = item
         r["models"][name]["sha256"] = download.item_digest(item)
@@ -1421,6 +1607,11 @@ def stage_build(a, paths: Paths) -> None:
     for k in ("LUOKE_ENGINE_PKG", "LUOKE_ENGINE_VERSION"):
         env.pop(k, None)        # 只认这里给的：环境里碰巧有的不算
     env.update(bundled_engine_env(a.repo_override.get("luoke-engine", ""), recipe, paths.out))     # 编在 <发布号>/engine.noindex
+    if engine_ver:
+        why = evaluated_engine_problem(load_evidence(paths.rec), os.path.join(env["LUOKE_ENGINE_PKG"], "luoke-engine"))
+        if why:     # 出版流水线续跑时计划评测前已经把这些格子排去重评（internal_build.plan_eval）；到这里还对不上就停，兜底
+            die(f"要打进主控的螺壳引擎不是评测过的那份：{why}。续跑出版会按现在这份引擎重评这些格子；"
+                "单跑 release.py 的，删掉 evidence/ 里记着别的 engine_sha256 的那些格子、重跑 eval（评测和打包要用同一份编好的引擎）")
     if vm_build.enabled(paths.release):
         # 编在一次性 VM 里，拷回来；下面的 minos 和泄漏词照样在宿主机上查（词表不进 VM）
         say(f"在 VM 里编（{vm_build.image_version()}）")
@@ -1452,14 +1643,73 @@ def bundled_engine_env(engine_src: str, recipe: Recipe, out: str) -> dict:
         if engine_src:
             die("给了 --repo luoke-engine=…，但配方的引擎不是螺壳引擎（luoke-engine-<版本>）：不打进主控")
         return {}
-    built = build_bundled_engine(engine_src, version, bundled_engine_commit(recipe), out)
+    built = prepare_bundled_engine(engine_src, version, bundled_engine_commit(recipe), out)
     return {"LUOKE_ENGINE_PKG": built, "LUOKE_ENGINE_VERSION": version}
 
 
-def build_bundled_engine(src: str, version: str, commit: str, out: str) -> str:
-    """螺壳引擎从冻结的源码现编（引擎仓库自己的 tools/package.sh：嵌着色器库、核只读段、单独一个文件跑自检），不用 release 上的包。
-    源码要正好在配方钉的提交、没有改动；编出来的 --version 要等于配方的版本（实验室包的是 <版本>-lab，过不了）。
-    返回放 luoke-engine 和许可文件的目录（build_app.sh 的 LUOKE_ENGINE_PKG）。"""
+ENGINE_STAMP = "built.json"     # <发布号>/engine.noindex/built.json：编的是哪个版本、哪个提交，程序的哈希（评测和打包靠它认同一份）
+
+
+def engine_stamp(exe: str) -> str:
+    """luoke-engine 程序（engine.noindex/luoke-engine-<版本>-macos-arm64/luoke-engine）旁边的 built.json"""
+    return os.path.join(os.path.dirname(os.path.dirname(exe)), ENGINE_STAMP)
+
+
+def built_engine_problem(exe: str, version: str, commit: str) -> str:
+    """编好的 luoke-engine 是不是按 commit 编的这一版：是就答空串，不是答原因。"""
+    if os.path.islink(exe) or not os.path.isfile(exe) or not os.access(exe, os.X_OK):
+        return "程序不在"
+    try:
+        with open(engine_stamp(exe), encoding="utf-8") as f:
+            stamp = json.load(f)
+    except (OSError, ValueError):
+        return f"旁边没有 {ENGINE_STAMP}，说不清是按哪个提交编的"
+    if (stamp.get("version"), stamp.get("commit")) != (version, commit):
+        return f"它是按 {str(stamp.get('commit'))[:7]} 编的 {stamp.get('version')}，配方要按 {commit[:7]} 编的 {version}"
+    if stamp.get("sha256") != download.sha256_file(exe):
+        return f"程序和编好时 {ENGINE_STAMP} 记的哈希对不上"
+    got = engine_version_of(exe)
+    if got != version:
+        return f"它说自己是 {got or '（读不出）'}，配方要 {version}"
+    return ""
+
+
+def built_engine_sha256(exe: str) -> str:
+    """编好的 luoke-engine 旁边 built.json 记的程序 sha256（built_engine_problem 核过和程序一致）；读不到是空串。"""
+    try:
+        with open(engine_stamp(exe), encoding="utf-8") as f:
+            return str(json.load(f).get("sha256") or "")
+    except (OSError, ValueError, AttributeError):
+        return ""
+
+
+def evaluated_engine_problem(evidence: dict, exe: str) -> str:
+    """要打进主控的螺壳引擎是不是这一版评测时跑的那份：这一版自己评的证据（不算 reused_from 沿用、拷来的）记了 engine_sha256 的，
+    要都等于这份程序的 sha256。编好的目录被清掉、续跑时重编了，程序不再是评过的那份，就答原因；对得上或没有可核的证据答空串。"""
+    want = {d["engine_sha256"] for d in evidence.values() if d.get("engine_sha256") and not d.get("reused_from")}
+    if not want:
+        return ""
+    got = download.sha256_file(exe) if os.path.isfile(exe) else ""
+    if want == {got}:
+        return ""
+    return (f"评测跑的是 sha256 {'、'.join(sorted(w[:12] + '…' for w in want))}，"
+            f"要打进去的是 {(got[:12] + '…') if got else '（程序不在）'}")
+
+
+def prepare_bundled_engine(src: str, version: str, commit: str, out: str) -> str:
+    """评测和打包用同一份螺壳引擎：这一版已经按钉的提交编好了（评测时编的，built.json 对得上）就沿用，没有才现编
+    （build_bundled_engine）。源码每次照样核。返回放 luoke-engine 和许可文件的目录。"""
+    check_engine_src(src, version, commit)
+    built = os.path.join(out, "engine.noindex", engine_dir_name(version))
+    exe = os.path.join(built, "luoke-engine")
+    if not built_engine_problem(exe, version, commit):
+        say(f"螺壳引擎 {version} @ {commit[:7]}：沿用这一版已经编好的那份（sha256 {download.sha256_file(exe)[:12]}…）")
+        return built
+    return build_bundled_engine(src, version, commit, out)
+
+
+def check_engine_src(src: str, version: str, commit: str) -> None:
+    """冻结的引擎源码要正好在配方钉的提交、没有改动。"""
     if not src or not os.path.isdir(src):
         die(f"配方的引擎是螺壳引擎 {version}：用 --repo luoke-engine=<冻结在 {commit[:7]} 的引擎源码> 给源码，出版现编")
 
@@ -1474,6 +1724,13 @@ def build_bundled_engine(src: str, version: str, commit: str, out: str) -> str:
     # 冻结时自己写的 .luoke-commit（internal_build.freeze_one）不算改动
     if git_out("status", "--porcelain", "--untracked-files=all", "--", ".", ":(exclude).luoke-commit"):
         die("螺壳引擎的源码有改动")
+
+
+def build_bundled_engine(src: str, version: str, commit: str, out: str) -> str:
+    """螺壳引擎从冻结的源码现编（引擎仓库自己的 tools/package.sh：嵌着色器库、核只读段、单独一个文件跑自检），不用 release 上的包。
+    源码要正好在配方钉的提交、没有改动；编出来的 --version 要等于配方的版本（实验室包的是 <版本>-lab，过不了）。
+    编好记 built.json（版本、提交、程序的哈希）。返回放 luoke-engine 和许可文件的目录（build_app.sh 的 LUOKE_ENGINE_PKG）。"""
+    check_engine_src(src, version, commit)
     stage = os.path.join(out, "engine.noindex")
     shutil.rmtree(stage, ignore_errors=True)        # 重跑时不拿上一次编的去查
     os.makedirs(stage)
@@ -1491,7 +1748,10 @@ def build_bundled_engine(src: str, version: str, commit: str, out: str) -> str:
     got = engine_version_of(exe)
     if got != version:
         die(f"螺壳引擎：编出来的版本是 {got or '（读不出）'}，配方要 {version}")
-    say(f"螺壳引擎 {version} @ {commit[:7]}：sha256 {download.sha256_file(exe)[:12]}…")
+    sha = download.sha256_file(exe)
+    with open(os.path.join(stage, ENGINE_STAMP), "w", encoding="utf-8") as f:
+        json.dump({"version": version, "commit": commit, "sha256": sha}, f, indent=1)
+    say(f"螺壳引擎 {version} @ {commit[:7]}：sha256 {sha[:12]}…")
     return built
 
 
@@ -1724,6 +1984,7 @@ def main() -> None:
     ap.add_argument("--model-source", default=os.path.expanduser("~/.omlx/models"), help="模型目录（只读）")
     ap.add_argument("--ime-corpus", default=os.path.expanduser("~/Codes/on-device-llm/ime_eval/private/corpus.tsv"))
     ap.add_argument("--engine-app", default="/Applications/oMLX.app")
+    ap.add_argument("--engine-bin", default="", help="配方的引擎是螺壳引擎时评测用的 luoke-engine（这一版编好的，旁边要有 built.json）")
     ap.add_argument("--accessory", action="append", default=[], help="名字=公证过的 .app 路径（例如 luoke-mail=~/Codes/luoke/luoke-mail/build.noindex/螺壳邮件助手.app），可写多次；进清单供首次运行安装，并各出一个安装器 DMG")
     ap.add_argument("--github", default=None, help="<账号>/<仓库>：主控 DMG 和引擎包放它的 Releases，tag 就是发布号")
     ap.add_argument("--gitlab", default=None, help="<组>/<仓库>：--github 那个仓库在 gitlab.com 上的镜像（luoke-releases 的 Actions 同步过去），清单里每个发布文件多一个地址；没有 --github 时不用")

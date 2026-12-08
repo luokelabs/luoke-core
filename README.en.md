@@ -6,7 +6,9 @@
 
 ## What it is
 
-Luoke is a menu-bar app, and in the Luoke family it owns inference: every model call on the Mac goes through it, including loading, queueing, stepping aside when memory is tight, and resting. The lab publishes the recipe, which says which model and which inference engine (a pinned, unmodified [oMLX](https://github.com/jundot/omlx)) each task uses, and which tasks are on for each memory tier. Every choice in the recipe is backed by evaluation evidence.
+Luoke is a menu-bar app, and in the Luoke family it owns inference: every model call on the Mac goes through it, including loading, queueing, stepping aside when memory is tight, and resting. The lab publishes the recipe, which says which model and which inference engine version each task uses, and which tasks are on for each memory tier. Every choice in the recipe is backed by evaluation evidence.
+
+The inference engine is the Luoke engine (luoke-engine). The recipe pins its version and source commit (`engine.version`, `engine.commit`; the commit must be exactly tag `v<version>`) and the flags it is started with (`engine.serve_args`). A release builds it from source at the pinned commit and bundles it into 螺壳.app (`Contents/Helpers/luoke-engine`), so it is signed and upgraded together with Luoke and never downloaded separately; the release evaluation runs that same build. The current recipe uses luoke-engine 0.1.4; oMLX, used before, is no longer the recipe's engine.
 
 Luoke also installs the apps. Tick an app in the Apps window and Luoke installs it, upgrades it, rolls it back to the previous version when needed, and on uninstall deletes only the data that app declared. Luoke Memory is bundled with Luoke (the Memory menu item).
 
@@ -32,19 +34,20 @@ You need Xcode or the Command Line Tools (Swift 5.9 or later) and the system `/u
 
 ```bash
 python3 -m unittest discover -s tests             # unit tests
-sh app/build_app.sh                               # builds the dev app: app/build.noindex/螺壳（开发）.app
-sh app/build_app.sh app/build.noindex --install   # and installs it into ~/Applications
+LUOKE_ENGINE_PKG=<engine package> sh app/build_app.sh   # builds the dev app app/build.noindex/螺壳（开发）.app with the Luoke engine
+LUOKE_ENGINE_PKG=<engine package> sh app/build_app.sh app/build.noindex --install   # and installs it into ~/Applications
 ```
 
 - The dev build's bundle id is `ai.luoke.core.dev` and its data lives in `~/Library/Application Support/luoke-core-dev/`, separate from the release build.
 - The first build downloads a pinned Python runtime from GitHub ([python-build-standalone](https://github.com/astral-sh/python-build-standalone)), verifies it and caches it in `~/Library/Caches/luoke-core/`.
 - The build looks for a [luoke-mem](https://github.com/luokelabs/luoke-mem) checkout next to this one (`../luoke-mem`, or set `LUOKE_MEM_SRC`); without it the app is built without Luoke Memory.
-- A dev build has no release manifest, so first run downloads nothing. Install the official oMLX yourself, at the version in the recipe's `engine.version`, and put the models in `~/.omlx/models` under the directory names in the recipe's `models`. The first-run check page says what is missing.
+- A dev build has no release manifest, so first run downloads nothing. The engine is bundled at build time: set `LUOKE_ENGINE_PKG` to the `luoke-engine-<version>-macos-arm64.tar.gz` from the Luoke engine release, or to a directory built at the recipe's `engine.commit` (a directory also needs `LUOKE_ENGINE_VERSION`). The version must equal the recipe's `engine.version` without the `luoke-engine-` prefix (currently 0.1.4); otherwise the hub doesn't use it. oMLX is no longer needed. Put the models in `~/.omlx/models` (or set `LUOKE_MODEL_SOURCE`) under the directory names in the recipe's `models`. The first-run check page says what is missing.
 
 Running the hub process directly, without packaging:
 
 ```bash
-python3 -m luoke_core serve --recipe recipes/dev.json --model-dir <model dir> --env <env dir> --socket /tmp/luoke-hub.sock
+python3 -m luoke_core serve --recipe recipes/dev.json --model-dir <model dir> --env <env dir> --socket /tmp/luoke-hub.sock \
+    --bundled-engine <luoke-engine binary> --bundled-engine-version 0.1.4
 python3 tools/hub_smoke.py --socket /tmp/luoke-hub.sock      # exercises every endpoint; --dispatch also tests dispatch
 ```
 
@@ -57,7 +60,7 @@ Inference stays on the Mac. The engine Luoke starts listens only on a random por
 Luoke goes online for two things only:
 
 - **Update checks**: `api.github.com` and `github.com`, automatic by default (daily for beta builds). It only notifies and never installs on its own. Turn it off with 每天自动检查 (check daily) at the bottom of the update window.
-- **Downloads**: at first run, when installing or upgrading an app under Apps, and when filling in after an upgrade. Models come from `modelscope.cn` and `huggingface.co`, the engine and apps from `github.com`. After first run, anything missing is downloaded automatically, except on a metered network.
+- **Downloads**: at first run, when installing or upgrading an app under Apps, and when filling in after an upgrade. Models come from `modelscope.cn` and `huggingface.co`, apps from `github.com` (the inference engine is inside 螺壳.app and is not downloaded separately). After first run, anything missing is downloaded automatically, except on a metered network.
 
 The local endpoint for advanced users (OpenAI-compatible, Settings → Advanced) is off by default, and when on it also listens only on 127.0.0.1.
 

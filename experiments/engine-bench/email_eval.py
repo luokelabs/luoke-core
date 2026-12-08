@@ -226,12 +226,14 @@ def main() -> None:
 
     sys.path.insert(0, a.core)
     from luoke_core.proxy import build_engine_payload
+    from luoke_core.recipe import Recipe
     spec = importlib.util.spec_from_file_location("run_bench", os.path.join(a.mail, "bench", "run_bench.py"))
     rb = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(rb)                       # 它自己把 luoke-mail 放进 sys.path，带进 engines、samples、triage
     recipe = json.load(open(os.path.join(a.core, "recipes", "dev.json"), encoding="utf-8"))
     base = recipe["assignment"][a.tier]["base"]
     meta = recipe["models"][base]
+    guard = Recipe(recipe).guard_gb(a.tier, float(a.tier))     # 按这一档的标称内存算
     Link = make_link_class(rb.engines, build_engine_payload, recipe, a.tier, meta.get("special_tokens", []))
     items = rb.samples.build()
     arms = [x.split("=", 1) for x in a.arm]
@@ -243,7 +245,7 @@ def main() -> None:
     E = {}
     try:
         for n, s in arms:
-            E[n] = Engine(n, s, a.models, meta["dir"], recipe["tiers"][a.tier]["guard_gb"], hot.get(n), tempfile.mkdtemp(prefix=f"email-eval-{n}-"))
+            E[n] = Engine(n, s, a.models, meta["dir"], guard, hot.get(n), tempfile.mkdtemp(prefix=f"email-eval-{n}-"))
         info = {n: {"spec": e.spec, "hot_cache": hot.get(n), "start_secs": e.start_secs, "load_secs": e.load()} for n, e in E.items()}
         for n, e in E.items():                        # 同出版的 --warmup：先空跑一封（内核、语法都热了），不计
             try:

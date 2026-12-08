@@ -1,5 +1,6 @@
 // 螺壳本体：菜单栏状态灯 + 设置页（V1 §1）。没有主窗口；首次运行流程在 FirstRun.swift。
 import AppKit
+import CryptoKit
 import Network
 import ServiceManagement
 import SwiftUI
@@ -99,6 +100,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         completionHandler([.banner, .sound])
     }
 
+    /// 要开首次运行：现在就当普通 App，系统照普通 App 的启动把它切到前台（见 AppWindows.regularAtLaunch）
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        if AppWindows.regularAtLaunch(args: CommandLine.arguments, installerLaunch: { Installer.isInstallerLaunch() },
+                                      canonicalCopy: { Installer.isCanonicalCopy }, firstRunNeeded: { FirstRun.needed() }) {
+            NSApp.setActivationPolicy(.regular)
+        }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         PlaceholderSettings.guardAgainstShowing()
         if let i = CommandLine.arguments.firstIndex(of: "--render-ui"), i + 1 < CommandLine.arguments.count {
@@ -139,41 +148,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             NSApp.terminate(nil)
             return
         }
-        // 正式版、开发版、开发实例用同一个环境目录（AppInfo.envDir）：另一个螺壳已经开着，这一个什么都不起，把那一个叫到前面就退。
-        // 两个同时开，主控抢 socket，邮件助手、agent 抢同一份数据
-        if AppInfo.hubAnswering(at: AppInfo.socketPath) {
-            BundledApps.note("另一个螺壳开着（\(AppInfo.socketPath) 有主控在应答），\(AppInfo.appName) 不起，退出")
-            let me = ProcessInfo.processInfo.processIdentifier
-            if let other = NSWorkspace.shared.runningApplications.first(where: {
-                $0.processIdentifier != me && ($0.bundleIdentifier ?? "").hasPrefix("ai.luoke.core") }), let url = other.bundleURL {
-                NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { _, _ in
-                    DispatchQueue.main.async { NSApp.terminate(nil) }
+        // 用户自己打开的还是登录时系统拉起的：只有现在读得到（启动事件还在处理），下面可能要等一会儿才接着起
+        let byUser = Self.openedByUser(notification)
+        // 正式版、开发版、开发实例用同一个环境目录（AppInfo.envDir）：两个同时开，主控抢 socket，邮件助手、agent 抢同一份数据。
+        // 另一个螺壳还在（主控在应答，或它的进程还没退）：多半是刚退出、还没走完，等它走完再起；等满了还在才把它叫到前面、自己退出
+        if LaunchWait.oldStillThere {
+            BundledApps.note("另一个螺壳还在（\(AppInfo.socketPath) 有主控在应答，或它还没退出），\(AppInfo.appName) 等它走完")
+            LaunchWait.begin(showWindow: byUser) { [weak self] start in
+                guard let self else { return }
+                if start {
+                    self.continueLaunch(byUser: byUser || self.reopenedWhileWaiting)
+                } else {
+                    let urls = self.pendingURLs
+                    self.pendingURLs = []
+                    LaunchWait.handOver(urls: urls)
                 }
-            } else {
-                NSApp.terminate(nil)
             }
             return
         }
+        continueLaunch(byUser: byUser)
+    }
+
+    /// 走到 continueLaunch 之前点进来的链接：起好以后再交给它们。冷启动时链接可能比 applicationDidFinishLaunching 先到，
+    /// 那时还没开始等，所以不看 LaunchWait.active，看这个
+    private var pendingURLs: [URL] = []
+    private var launched = false
+    /// 等的时候用户点了程序坞（登录项拉起的那次本来不开主窗口）：起好以后照用户打开的开
+    private var reopenedWhileWaiting = false
+
+    private func continueLaunch(byUser: Bool) {
+        launched = true
         MenuBar.shared.install()
         Installer.retireStrayCopies()         // 两处各有一份（老用户又拖了一份进 /Applications）：另一份挪进 previous.noindex（ADR 0012）
         // 上一次换包的结果（ADR 0012）：没成的话现在跑的是脚本放回的旧版，"刚升级"的标记作废，照实说一声
         if let r = Swap.takeResult(), !r.ok {
             try? FileManager.default.removeItem(at: Installer.upgradeFile)
-            let text = (r.why.contains("Operation not permitted")
-                ? "macOS 的「App 管理」权限挡住了这次替换。到 系统设置 → 隐私与安全性 → App 管理 里打开「\(AppInfo.appName)」，再检查一次更新。"
-                : r.why + "。") + "原来的螺壳照常能用。"
+            let (text, askSettings) = UpgradeNotDone.message(r.why)
             // 带主窗口：盖在主窗口上的一张卡片，不弹框（11-10：只有一个窗口）
-            if !UpgradeNotDone.show(text) {
+            if !UpgradeNotDone.show(text, askSettings: askSettings) {
                 let a = NSAlert()
                 a.messageText = UpgradeNotDone.title
                 a.informativeText = text
-                DispatchQueue.main.async { a.runModal() }
+                a.addButton(withTitle: askSettings ? "打开系统设置" : "好")
+                if askSettings { a.addButton(withTitle: "以后再说") }
+                DispatchQueue.main.async {
+                    if a.runModal() == .alertFirstButtonReturn, askSettings { InstallerProgress.openAppManagement() }
+                }
             }
         }
         CommandLineTool.repoint()               // 改名、换位置以后命令行链接跟上
         Updater.cleanupAfterUpgrade()          // 上一次经"检查更新"升级时挂的 DMG：卸下、删掉（首次设置没走完也做，luoke-core#28）
         // 用户自己打开螺壳就开主窗口；登录时自动启动、点通知或链接拉起的不开。首次运行、升级的窗口先出，走完再开（#112）
-        let byUser = Self.openedByUser(notification)
         let preselect = Installer.takePreselect()
         if FirstRun.needed() {
             _ = Installer.takeUpgrade()           // 首次运行没走完就被升级了：照首次运行走，标记作废
@@ -186,12 +211,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 MainWindow.openAfterSetup = byUser && preselect == nil
                 UpgradeWindow.show(from: up.from, to: up.to, then: preselect)   // 应用的安装器顺带升级了螺壳：升级完到「应用」窗口里接着装它
             } else {
-                Accessories.launchResident()   // 主控是唯一的登录项：常驻配件由它在登录时拉起（V1 §1）
+                Accessories.verifyInBackground { Accessories.launchResident() }   // 主控是唯一的登录项：常驻配件由它在登录时拉起（V1 §1）；先在后台核签名
                 if let p = preselect { FirstRun.showAdd(accessory: p) }
                 else if byUser { MainWindow.show() }
             }
         }
         Accessories.watchResident()
+        MountedUpgrade.watch()      // 用户打开装着新版螺壳的安装盘：接上，不用拖（开着时拖进去替换，访达报「正在使用」）
+        let urls = pendingURLs
+        pendingURLs = []
+        if !urls.isEmpty { application(NSApp, open: urls) }
     }
 
     /// 这次启动是用户自己打开的（访达、启动台、程序坞，或安装器、升级换包后打开的）。不算：系统按登录项拉起的；
@@ -213,6 +242,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         // 一律答 false：要开的窗口这里都自己开了；答 true 会让 SwiftUI 再按默认做法开它的场景（设置）
         if Self.byLoginItem() { return false }      // 已经在跑，登录时系统又按登录项拉了一次：不是用户打开的（#112）
+        if LaunchWait.active {      // 还在等上一个螺壳走完：什么都还没起，叫出「正在启动…」，起好后开主窗口
+            reopenedWhileWaiting = true
+            LaunchWait.bringFront()
+            return false
+        }
         if let p = Installer.takePreselect() {
             if FirstRun.needed() { FirstRun.show(preselect: p) } else { FirstRun.showAdd(accessory: p) }
             return false
@@ -237,6 +271,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     /// （主控没在跑时系统会拉起主控，再把链接交过来）
     func application(_ application: NSApplication, open urls: [URL]) {
         if Installer.isInstallerLaunch() || !Installer.isCanonicalCopy { return }
+        if !launched { pendingURLs += urls; return }      // 还没起好（冷启动时先到的，或还在等上一个螺壳走完）：起好再处理
         for u in urls where !Memory.handle(u) { _ = AppLink.handle(u) }
     }
 
@@ -311,6 +346,11 @@ final class HubModel: ObservableObject {
             if let p = Installer.takePreselect() { FirstRun.showAdd(accessory: p) }   // 某个应用的安装器把预选交过来了（它只激活我们，不走 reopen）
         }
         refresh()
+        // 用户在设置里换了界面语言：常驻的邮件助手换一个进程，主控下一次读状态时就知道（refresh 里核对）
+        UILanguage.watch { [weak self] _ in
+            MailHelper.languageChanged()
+            self?.refresh()
+        }
         if problem == nil {
             MainWindow.startCore()     // 主控起来了：起 agent 核心、连上它（带了主窗口才有；重复调不要紧）
             BundledApps.all.forEach { $0.start() }      // 收进来的应用也由本体起（带了才有）
@@ -351,6 +391,7 @@ final class HubModel: ObservableObject {
                     self.status = st
                     self.hubError = nil
                     self.autoDownload(st)
+                    self.syncLanguage(st)
                 case .failure(let e):
                     self.status = nil
                     self.hubError = (e as? HubError)?.message ?? e.localizedDescription
@@ -400,6 +441,21 @@ final class HubModel: ObservableObject {
         tierErrorTier = nil
         tierError = nil
         update(["tier": tier == (status?.memoryTier ?? tier) ? NSNull() : tier])    // 选回内存算的档就清掉设置
+    }
+
+    /// 主控记的界面语言和本体的不一样（刚起来、主控重起过、用户换了语言）：告诉它，它起空闲任务时照这个设 LUOKE_LANG
+    /// 正在发、还没回的那个值：同一个值不同时发两遍。回来就清掉，成不成都由下一次读状态核对，不一样再发（主控重起过、上次没发成）
+    private var languageSending: String?
+    private func syncLanguage(_ st: HubStatus) {
+        let want = UILanguage.current
+        guard st.uiLanguage != want, languageSending != want else { return }
+        languageSending = want
+        queue.async { [weak self] in
+            _ = try? self?.client.settings(["ui_language": want])
+            DispatchQueue.main.async {
+                if self?.languageSending == want { self?.languageSending = nil }
+            }
+        }
     }
 
     private func update(_ patch: [String: Any]) {
@@ -700,40 +756,201 @@ enum Accessories {
         let app: URL
         let version: String
         var bundled = false       // 在本体里（BundledApps），app 是螺壳自己，没有单独的 .app
+        var problem: String? = nil   // 单独安装的、签名核不过：原因类别（CodeSigning.staticProblem）；nil 是核过了或者本体里带的
     }
 
-    /// includeDisabled：连用户停用了的本体里的应用也列（「应用」窗口、卸载全部要看到它）
-    static func installed(includeDisabled: Bool = false) -> [Manifest] {
+    /// 单独安装的配件放在这两处（用户都能写，所以每个都要核签名），先应用、后输入法（`dedupe` 按这个次序认位置）。测试换成临时目录
+    static var searchDirs: () -> [URL] = {
         let home = FileManager.default.homeDirectoryForCurrentUser
-        var out: [Manifest] = []
-        for dir in [home.appendingPathComponent("Applications"), home.appendingPathComponent("Library/Input Methods")] {
+        return [home.appendingPathComponent("Applications"), home.appendingPathComponent("Library/Input Methods")]
+    }
+    /// 核一个单独安装的配件的签名（过了是 nil）。测试换成假的
+    static var verify: (URL, String) -> String? = { app, bid in CodeSigning.staticProblem(app: app, identifier: bid, allowed: devAllowed()) }
+
+    /// 开发版的本机放行名单（`dev_app.sh --allow-local` 写的，一行一个主程序的 cdhash，`#` 开头是注释；主控读同一个文件）：
+    /// 本机自己编的、没有正式签名的配件（输入法）也能接开发版。只有开发版、实验室构建认；正式版不读这个文件，也不认任何环境变量
+    static func devAllowed(developmentBuild: Bool = BundledApps.developmentBuild,
+                           file: URL = AppInfo.envDir.appendingPathComponent(devAllowedFile)) -> Set<String> {
+        guard developmentBuild, let text = try? String(contentsOf: file, encoding: .utf8) else { return [] }
+        return Set(text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+            .filter { !$0.isEmpty && !$0.hasPrefix("#") })
+    }
+    static let devAllowedFile = "dev-allow-local.txt"
+
+    /// 单独安装的配件不能用的名字：螺壳自己的
+    static let reservedNames: Set<String> = ["luoke-core"]
+
+    // ---- 核过的结果记在内存里：键是 .app 的真实路径和几个要紧文件的 stat，键没变就不重核 ----
+    // 和主控（accessories.signature_key / tree_key）同一个办法：每次扫描只看这几个文件（便宜）；包里别的文件（Python 配件的 .py、
+    // 嵌套的程序）在拉起它之前看整个包（treeKey），变过就不拉、忘掉结果，下一次扫描重核
+    private static var verified: [String: (key: String, problem: String?, tree: String?)] = [:]
+    private static let verifiedLock = NSLock()
+
+    /// (设备, inode, 类型和权限, 大小, 修改时间, 变更时间)。变更时间（ctime）用户改不回去：原地改了文件、再把 mtime 改回去，ctime 照样变。
+    /// 包本身那一层不算 ctime：LaunchServices 打开它时会往上写扩展属性（上次打开的时间），ctime 跟着变，并不是包被改了
+    private static func statKey(_ st: stat, ctime: Bool = true) -> String {
+        "\(st.st_dev):\(st.st_ino):\(st.st_mode):\(st.st_size):\(st.st_mtimespec.tv_sec).\(st.st_mtimespec.tv_nsec)"
+            + (ctime ? ":\(st.st_ctimespec.tv_sec).\(st.st_ctimespec.tv_nsec)" : "")
+    }
+
+    /// 这几样变了就要重核：Info.plist、清单、主程序（签名的 CodeDirectory 在里面）、签名封印的资源表、钉上的公证票据
+    static func signatureKey(_ app: URL) -> String {
+        let real = app.resolvingSymlinksInPath().path
+        let info = app.appendingPathComponent("Contents/Info.plist")
+        let exe = (NSDictionary(contentsOf: info)?["CFBundleExecutable"] as? String).map { "Contents/MacOS/\($0)" } ?? "Contents/MacOS"
+        let parts = ["", "Contents", "Contents/Info.plist", "Contents/Resources/luoke-accessory.json", exe,
+                     "Contents/_CodeSignature/CodeResources", "Contents/CodeResources"].map { rel -> String in
+            var st = stat()
+            let path = rel.isEmpty ? real : (real as NSString).appendingPathComponent(rel)
+            guard lstat(path, &st) == 0 else { return "-" }
+            return statKey(st, ctime: !rel.isEmpty)
+        }
+        return ([real] + parts).joined(separator: "|")
+    }
+
+    /// 整个包里每个文件、目录、链接的相对路径和 stat（带 ctime）的摘要：包里任何一个文件被改、加、删、换都会变。只 lstat、不读内容。
+    /// 读不全是 nil，当变过
+    static func treeKey(_ app: URL) -> String? {
+        let root = app.resolvingSymlinksInPath().path
+        var st = stat()
+        guard lstat(root, &st) == 0 else { return nil }
+        var h = SHA256()
+        h.update(data: Data(statKey(st, ctime: false).utf8))
+        var failed = false
+        guard let e = FileManager.default.enumerator(at: URL(fileURLWithPath: root), includingPropertiesForKeys: nil,
+                                                     options: [], errorHandler: { _, _ in failed = true; return true }) else { return nil }
+        var entries: [String] = []
+        for case let u as URL in e {
+            let p = u.path
+            guard lstat(p, &st) == 0 else { return nil }
+            entries.append(String(p.dropFirst(root.count)) + "|" + statKey(st))
+        }
+        if failed { return nil }
+        for line in entries.sorted() { h.update(data: Data((line + "\n").utf8)) }
+        return h.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// 这个 .app 的签名核得过吗（过了是 nil）。读清单之前和核完以后各看一次键（连整个包）：中间被换过，就当这次没核过、也不记下
+    static func signatureProblem(_ app: URL, bundleID: String, before: String) -> String? {
+        verifiedLock.lock()
+        let hit = verified[app.path]
+        verifiedLock.unlock()
+        if let hit, hit.key == before, signatureKey(app) == before { return hit.problem }
+        let tree = treeKey(app)
+        let problem = verify(app, bundleID)
+        guard signatureKey(app) == before, let tree, treeKey(app) == tree else { return "changed" }
+        verifiedLock.lock()
+        verified[app.path] = (before, problem, tree)
+        verifiedLock.unlock()
+        if let problem { NSLog("配件签名核不过（%@）：%@ %@", problem, bundleID, app.path) }
+        return problem
+    }
+
+    /// 核过以后包没换过、包里也没有哪个文件变过（拉起它之前看）。变过就忘掉这一份的结果，下一次扫描重核
+    static func unchangedSinceVerified(_ app: URL) -> Bool {
+        verifiedLock.lock()
+        let hit = verified[app.path]
+        verifiedLock.unlock()
+        if let hit, hit.problem == nil, let tree = hit.tree, signatureKey(app) == hit.key, treeKey(app) == tree { return true }
+        verifiedLock.lock(); verified[app.path] = nil; verifiedLock.unlock()
+        NSLog("配件核过签名以后变过，这次不拉起，下次扫描重核：%@", app.path)
+        return false
+    }
+
+    static func forgetVerified() {
+        verifiedLock.lock(); verified.removeAll(); verifiedLock.unlock()
+    }
+
+    /// includeDisabled：连用户停用了的本体里的应用也列（「应用」窗口、卸载全部要看到它）。
+    /// includeRejected：连签名核不过的单独安装的也列（`problem` 不是 nil）：只给「应用」页显示「签名不对」和卸载用，
+    /// 别的地方（拉起、保活、给主窗口的已装列表、找工具）只用核过的
+    static func installed(includeDisabled: Bool = false, includeRejected: Bool = false) -> [Manifest] {
+        var (good, bad) = scanSeparate()
+        let (kept, dropped) = dedupe(good)
+        good = kept
+        bad += dropped.map { var d = $0; d.problem = "duplicate"; return d }     // 重名分不出：界面上照样列出来（「装了两份」），能卸
+        var out = good
+        for b in BundledApps.all {                // 本体里那份盖过 ~/Applications 里还没迁走的旧包，也不许单独安装的用它的名字
+            guard let m = b.manifest else { continue }
+            out.removeAll { $0.bundleID == m.bundleID || $0.accessory == m.accessory }
+            bad.removeAll { $0.bundleID == m.bundleID || $0.accessory == m.accessory }
+            if includeDisabled || b.enabled { out.append(m) }
+        }
+        if includeRejected { out += bad.filter { r in !out.contains { $0.accessory == r.accessory } } }
+        return out
+    }
+
+    /// 启动时先在后台把单独安装的配件核一遍（结果记在内存里），再回主线程拉起常驻配件：大的 Python 配件整包核一遍要几秒，不卡主线程
+    static func verifyInBackground(then: @escaping () -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = scanSeparate()
+            DispatchQueue.main.async(execute: then)
+        }
+    }
+
+    /// 扫两个目录里单独安装的配件，逐个核签名：(核过的, 核不过的)。不碰 BundledApps，后台线程上也能调
+    private static func scanSeparate() -> (good: [Manifest], bad: [Manifest]) {
+        var good: [Manifest] = [], bad: [Manifest] = []
+        for dir in searchDirs() {
             let items = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
             for app in items where app.pathExtension == "app" {
+                let key = signatureKey(app)
                 let m = app.appendingPathComponent("Contents/Resources/luoke-accessory.json")
                 guard let data = try? Data(contentsOf: m), let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                       o["contract"] as? Int == 1, let acc = o["accessory"] as? String, let bid = o["bundle_id"] as? String else { continue }
-                out.append(Manifest(accessory: acc, bundleID: bid, name: o["name"] as? String ?? acc,
-                                    resident: o["resident"] as? Bool ?? false, type: o["type"] as? String ?? "app", app: app,
-                                    version: o["version"] as? String ?? ""))
+                if reservedNames.contains(acc) { NSLog("单独安装的 %@ 用了螺壳自己的名字 %@，不收", app.path, acc); continue }
+                var man = Manifest(accessory: acc, bundleID: bid, name: o["name"] as? String ?? acc,
+                                   resident: o["resident"] as? Bool ?? false, type: o["type"] as? String ?? "app", app: app,
+                                   version: o["version"] as? String ?? "")
+                man.problem = signatureProblem(app, bundleID: bid, before: key)
+                if man.problem == nil { good.append(man) } else { bad.append(man) }
             }
         }
-        for b in BundledApps.all {                // 本体里那份盖过 ~/Applications 里还没迁走的旧包
-            guard let m = b.manifest else { continue }
-            out.removeAll { $0.bundleID == m.bundleID }
-            if includeDisabled || b.enabled { out.append(m) }
+        return (good, bad)
+    }
+
+    /// 核过的单独安装的里，两份报同一个名字或同一个 bundle id：取这一类规定的位置那份（应用在 ~/Applications，
+    /// 输入法在 ~/Library/Input Methods）；还分不出就都不收，写日志。(收下的, 没收的)：没收的由 installed 记成 duplicate
+    static func dedupe(_ found: [Manifest]) -> (kept: [Manifest], dropped: [Manifest]) {
+        let byName = dedupe(found, by: \.accessory), byID = dedupe(byName.kept, by: \.bundleID)
+        return (byID.kept, (byName.dropped + byID.dropped).sorted { $0.app.path < $1.app.path })
+    }
+
+    private static func dedupe(_ found: [Manifest], by key: KeyPath<Manifest, String>) -> (kept: [Manifest], dropped: [Manifest]) {
+        var out: [Manifest] = [], dropped: [Manifest] = []
+        for name in Set(found.map { $0[keyPath: key] }) {
+            let same = found.filter { $0[keyPath: key] == name }
+            if same.count == 1 { out.append(same[0]); continue }
+            let home = searchDirs()
+            let preferred = same.filter { m in
+                let dir = m.app.deletingLastPathComponent().resolvingSymlinksInPath().path
+                let want = m.type == "input-method" ? home.last : home.first
+                return want.map { dir == $0.resolvingSymlinksInPath().path } ?? false
+            }
+            if preferred.count == 1 {
+                out.append(preferred[0])
+                dropped += same.filter { $0.app != preferred[0].app }
+            } else {
+                NSLog("单独安装的配件 %@ 有 %d 份，分不出用哪份，都不收", name, same.count)
+                dropped += same
+            }
         }
-        return out
+        return (out.sorted { $0.app.path < $1.app.path }, dropped)
     }
 
     /// 配件最近一次的常驻声明（主控持久化在 state.json；登录时主控可能还没起，直接读文件），没声明过的用清单默认值。
     static func wantsResident(_ m: Manifest) -> Bool {
-        let stateURL = AppInfo.envDir.appendingPathComponent("state.json")
-        if let data = try? Data(contentsOf: stateURL), let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        if let data = try? Data(contentsOf: stateURL()), let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let declared = (o["resident"] as? [String: Bool])?[m.accessory] {
             return declared
         }
         return m.resident
     }
+
+    /// 主控的 state.json。测试换成临时文件
+    static var stateURL: () -> URL = { AppInfo.envDir.appendingPathComponent("state.json") }
+    /// 真正拉起一个配件。测试换成记下来
+    static var opener: (Manifest) -> Void = { m in AppPlacement.open(m.app, newInstance: true, background: true, args: ["--resident"]) }
 
     static let memoryBundleID = "ai.luoke.memory"
     /// 正在被卸载的配件：退出监听别再把它拉起来
@@ -744,6 +961,7 @@ enum Accessories {
     }
 
     /// 拉起要常驻的配件，入口后加 --resident（系统拉起的配件和组件配件不在此列）。已在运行的不碰（再拉只会变成"再次打开"）。
+    /// 只拉签名核过的（`installed()` 默认就只给核过的）
     static func launchResident() {
         // 压着不重启的（升级中排队等换装、正在卸载的）不拉（luoke-top 10-23 核查：之前升级时每装好一项就把它们拉起来、再按路径结束）
         for m in installed() where m.type == "app" && wantsResident(m) && !isRunning(m.bundleID) && !noRestart.contains(m.bundleID) && !retired(m) {
@@ -757,19 +975,26 @@ enum Accessories {
     }
 
     static func launch(_ m: Manifest) {
-        AppPlacement.open(m.app, newInstance: true, background: true, args: ["--resident"])
+        guard m.problem == nil, m.bundled || unchangedSinceVerified(m.app) else { return }
+        opener(m)
     }
 
     // ---- 异常退出就重启（V1 §1）：配件 exiting 过的不算；十分钟内最多拉 3 次，免得循环 ----
     private static var restarts: [String: [Date]] = [:]
     private static var observer: NSObjectProtocol?
 
+    /// 退出了的这个程序要不要按常驻配件重启：签名核过的、app 类型、要常驻、没压着、没并进本体的。不是就 nil
+    static func restartCandidate(_ bundleID: String) -> Manifest? {
+        guard !noRestart.contains(bundleID), let m = installed().first(where: { $0.bundleID == bundleID }),
+              m.type == "app", wantsResident(m), !retired(m) else { return nil }
+        return m
+    }
+
     static func watchResident() {
         observer = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didTerminateApplicationNotification,
                                                                      object: nil, queue: .main) { note in
             guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-                  let bid = app.bundleIdentifier, !noRestart.contains(bid), let m = installed().first(where: { $0.bundleID == bid }),
-                  m.type == "app", wantsResident(m), !retired(m) else { return }
+                  let bid = app.bundleIdentifier, let m = restartCandidate(bid) else { return }
             let exited = HubModel.shared.status?.exited[m.accessory] ?? 0
             if Date().timeIntervalSince1970 - exited < 30 { return }     // 它自己说了要退出
             var times = (restarts[m.accessory] ?? []).filter { Date().timeIntervalSince($0) < 600 }

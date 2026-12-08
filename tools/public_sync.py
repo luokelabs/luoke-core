@@ -53,16 +53,17 @@ DEFAULT_PATTERNS = "~/.config/luoke/leak-patterns"
 SESSION_FILES = ("CLAUDE.md", "CLAUDE.local.md", "STATUS.md")
 _OWNER_WORD = "\u4e3b\u4eba"        # 内部称呼；写成转义，免得这个文件自己命中
 # luokelabs 下公开的仓库；链接指向别的（私有）仓库就算泄漏。新公开一个仓库要加进来，不然链到它会停
-PUBLIC_REPOS = ("luoke", "luoke-agent", "luoke-atlas", "luoke-contribute", "luoke-core", "luoke-ime", "luoke-internal-builds",
-                "luoke-mail", "luoke-mem", "luoke-releases", "luoke-scan", "luoke-search")   # agent、scan、search：用原名建公开仓库，私有的是 -private
-_NOT_PUBLIC = r"(?!(?:" + "|".join(PUBLIC_REPOS) + r")(?:\.git)?(?![\w-]|\.\w))"     # 公开仓库名后面跟句号（句末）也算公开
+PUBLIC_REPOS = ("luoke", "luoke-agent", "luoke-atlas", "luoke-bench", "luoke-contribute", "luoke-core", "luoke-ime", "luoke-internal-builds",
+                "luoke-mail", "luoke-mem", "luoke-releases", "luoke-research", "luoke-scan", "luoke-search",   # agent、scan、search：用原名建公开仓库，私有的是 -private
+                "gemma4-31b-ane", "macaq-mlx", "qwen3.5-9b-ane")
+_NOT_PUBLIC = r"(?!(?:" + "|".join(map(re.escape, PUBLIC_REPOS)) + r")(?:\.git)?(?![\w-]|\.\w))"     # 公开仓库名后面跟句号（句末）也算公开
 GENERIC = [
     # 文档和测试里的示例地址（me@gmail.com、12345678@qq.com 这类）不算；QQ 号只放过 12345 到 1234567890 这几个
     ("个人邮箱", re.compile(r"(?<![\w.%+-])(?!(?:me|you|user|test|demo|new|work|home|[a-z]|12345(?:6(?:7(?:8(?:9(?:0)?)?)?)?)?)(?:(?:\+|%2B)\w+)?@)"
                          r"[A-Za-z0-9._%+-]+@(?:vip\.)?(?:gmail|qq|163|126|outlook|hotmail|icloud|me|foxmail|yahoo)\.com", re.I)),
     # 对外只用 10-30 定的公开地址；公司域名一律不出现
     ("内部邮箱", re.compile(r"(?<![\w.%+-])(?!" + re.escape(EXPORT_EMAIL) + r"\b)[A-Za-z0-9._%+-]+@(?:[\w-]+\.)*luoke\.ai\b|\blay2\.dev\b", re.I)),
-    ("本机路径", re.compile(r"/Users/(?!(?:me|you|x|user|<[^>]*>)/)[A-Za-z0-9._-]+/")),
+    ("本机路径", re.compile(r"/Users/(?!(?:me|you|x|user|Shared|<[^>]*>)/)[A-Za-z0-9._-]+/")),
     # GitHub、GitLab 上的任何不公开的仓库；别的写法（裸的 luokelabs/x、API、raw 地址）只认 luoke 开头的，
     # 不然 Hugging Face 上公开的模型（huggingface.co/luokelabs/Qwen…）也会算
     ("私有仓库", re.compile(r"luoke-[a-z]+-priv" r"ate\b|(?:github|gitlab)\.com[/:]luokelabs/" + _NOT_PUBLIC + r"[\w.-]+"

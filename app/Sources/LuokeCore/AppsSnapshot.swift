@@ -30,6 +30,11 @@ struct AppsNoticeEntry: Equatable {
 }
 
 enum AppsSnapshot {
+    /// 装着的那份签名核不过：螺壳当它没装（不拉起、不给任务），行上就这一句，「安装」把它换掉
+    static let badSignature = "签名不对"
+    /// 同一个应用装了两份、分不出用哪份：签名是对的，螺壳一份也不用，只给「卸载」
+    static let duplicate = "装了两份"
+
     static func entries(_ m: AppsModel) -> [AppEntry] {
         entries(rows: m.rows, phase: m.phase, progress: m.progress, fraction: m.fraction,
                 previous: m.previous.mapValues { $0["previous"] as? String ?? "" })
@@ -43,6 +48,10 @@ enum AppsSnapshot {
                 state = .working(label: progress, progress: fraction)
             } else if r.installed == nil, let why = r.unavailable {
                 state = .unavailable(reason: why)
+            } else if r.duplicate {
+                state = .unavailable(reason: duplicate)          // 重新安装解不开：卸掉再装
+            } else if r.badSignature, r.latest == nil {
+                state = .unavailable(reason: badSignature)       // 清单里没有它，装不回来：只能卸载
             } else if r.canUpdate, let v = r.latest {
                 state = .update(to: v)
             } else if r.installed == nil {
@@ -54,6 +63,7 @@ enum AppsSnapshot {
             }
             // 「更多」里的次序照原来的菜单：重新启动输入法、回到上一版、停用 / 删除数据；卸载是行尾的图标
             var actions: [AppEntry.Action] = []
+            if r.rejected != nil { actions.append(.uninstall) }
             if r.installed != nil {
                 if r.disabled { actions.append(.enable) }
                 if r.type == "input-method" { actions.append(.restart) }
@@ -67,8 +77,13 @@ enum AppsSnapshot {
             }
             return AppEntry(id: r.id, name: r.name, tagline: r.tagline ?? "", version: r.installed ?? r.latest ?? "",
                             poweredBy: !r.id.hasPrefix("luoke-"), state: state, bundled: r.bundled,
-                            facts: r.installed == nil ? facts(r) : [], actions: actions)
+                            facts: r.installed == nil ? rejectedFact(r) + facts(r) : [], actions: actions)
         }
+    }
+
+    /// 装着但螺壳不认的那份：放在最前面的一句
+    static func rejectedFact(_ r: AppsModel.Row) -> [String] {
+        r.duplicate ? [duplicate] : r.badSignature ? [badSignature] : []
     }
 
     /// 没装的：大小、从哪一档起能用、会要什么

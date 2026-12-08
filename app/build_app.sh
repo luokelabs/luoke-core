@@ -302,7 +302,17 @@ if [ -n "$scan_out" ]; then
   mkdir -p "$app/Contents/Helpers"
   ditto "$scan_out/luoke-scan/Helpers" "$app/Contents/Helpers"
   codesign --force --sign - "$app"          # 不带 --deep：程序的签名和标识留着
-  for p in luoke-scan:ai.luoke.scan luoke-scan-admin:ai.luoke.scan.admin clamscan:ai.luoke.scan.clamscan freshclam:ai.luoke.scan.freshclam sigtool:ai.luoke.scan.sigtool yara:ai.luoke.scan.yara; do
+  # 要核的程序：扫描自己的两个，加上包里 Resources/scan/bundled-tools.json 列的 Helpers/<名字>（旧版扫描带 clamscan、freshclam、
+  # sigtool、yara；只做清理以后什么都不带，luoke-scan#286）。列了的一定要在、标识要是 ai.luoke.scan.<名字>
+  # 只认单独的程序文件（Helpers/<名字>）：像「Helpers/luoke-scan（ClamAV 根证书 clamav.crt）」这种说的是编进程序里的东西，不是文件
+  tools=$(/usr/bin/python3 -I -c 'import json,re,sys
+for t in json.load(open(sys.argv[1])):
+    f = t.get("file", "")
+    m = re.fullmatch(r"Helpers/([A-Za-z0-9._+-]+)", f)
+    if m and m.group(1) not in ("luoke-scan", "luoke-scan-admin"):
+        print(m.group(1))' "$app/Contents/Resources/scan/bundled-tools.json") || { echo "扫描的 bundled-tools.json 读不了" >&2; exit 1; }
+  for p in luoke-scan:ai.luoke.scan luoke-scan-admin:ai.luoke.scan.admin $(for t in $tools; do printf '%s:ai.luoke.scan.%s ' "$t" "$t"; done); do
+    [ -f "$app/Contents/Helpers/${p%%:*}" ] || { echo "Helpers 里没有 ${p%%:*}（扫描的包里应该有）" >&2; exit 1; }
     signed=$(codesign -dv "$app/Contents/Helpers/${p%%:*}" 2>&1 | sed -n 's/^Identifier=//p')
     [ "$signed" = "${p#*:}" ] || { echo "Helpers 里的 ${p%%:*} 签名 id 是 ${signed}，不是 ${p#*:}：root 那一步和扫描认不出它" >&2; exit 1; }
   done

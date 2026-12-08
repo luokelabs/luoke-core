@@ -21,6 +21,9 @@ from . import jobs as idle_jobs, CONTRACT, __version__, accessories, machine
 from . import apps, download, procs
 from . import endpoint as endpoint_mod
 from .dispatch import BATTERY_MODES, Dispatcher
+
+# 界面语言（主窗口跟系统或设置里选的）。应用拿到的是环境变量 LUOKE_LANG，值就是这两个之一；没有就按中文
+UI_LANGUAGES = ("zh", "en")
 from .engine import Engine, EngineError, engine_package, is_engine_version, native_engine
 from .proxy import STATUS, BadRequest, build_engine_payload, error_body, estimate_secs, tokenizer_markers
 from .recipe import SPECIAL_KINDS, Recipe
@@ -130,8 +133,6 @@ class Hub:
         self.embed_priority_waiting = 0
         self.model_cv = threading.Condition()
         self.model_users: dict = {}
-        self.extra_users: dict = {}     # 和底座一起放着的用户模型，谁在用（闲了才卸）
-        self.user_model_last_use = 0.0
         self.downloads: dict = {}            # 清单项名 -> {"state": queued/downloading/done/failed, "done", "total", "file", "error"}
         self.download_thread: Optional[threading.Thread] = None
         self.env_dir = env_dir
@@ -148,9 +149,11 @@ class Hub:
         self.logf = open(os.path.join(env_dir, "logs", "hub.log"), "a", encoding="utf-8")
         self.loglock = threading.Lock()
         self.mem_gb = mem_gb or machine.mem_gb()
+        self.lab_tier = tier            # 实验室按某一档跑（出版评测的 --tier）：引擎的上限按那一档的标称内存算（tier_params）
         self.settings_path = os.path.join(env_dir, "settings.json")
         self.settings = {"power_mode": "balanced", "background_on_battery": False, "battery_mode": None, "pause_on_low_power": True, "tier": None,
-                         "endpoint_enabled": False, "endpoint_port": endpoint_mod.DEFAULT_PORT}   # 给高级用户的本机端点，默认关
+                         "endpoint_enabled": False, "endpoint_port": endpoint_mod.DEFAULT_PORT,   # 给高级用户的本机端点，默认关
+                         "ui_language": None}     # 界面语言（zh / en）：本体启动和用户切换时告诉主控，空闲任务照它设 LUOKE_LANG
         try:
             with open(self.settings_path, encoding="utf-8") as f:
                 self.settings.update({k: v for k, v in json.load(f).items() if k in self.settings})
@@ -171,7 +174,7 @@ class Hub:
         self.tier_name = want
         if not self.tier_name:
             raise RuntimeError(f"没有适合 {self.mem_gb:.0f} GB 的硬件档")
-        self.tier = recipe.tier(self.tier_name)
+        self.tier = self.tier_params(self.tier_name)
         self.dispatcher = Dispatcher(time.time, self.tier)
         self.base_name = recipe.base_for(self.tier_name)
         eng = recipe.engine
@@ -181,7 +184,7 @@ class Hub:
         # /Applications/oMLX.app：那是用户自己装的，版本、参数都可能对不上，起了只会反复崩到熔断（luoke-core#143）
         self.engine_app = self.bundled_engine() or self.installed_engine_app() or self.recipe_engine_app() or self.engine_install_app()
         self.engine = Engine(self.engine_app, os.path.join(env_dir, "engine", eng["version"]), model_dir,
-                             self.tier["guard_gb"], eng.get("log_level", "warning"), self.log)
+                             self.tier["guard_gb"], eng.get("log_level", "warning"), self.log, eng.get("serve_args"))
         self.engine_python = os.path.join(self.engine_app, eng.get("python", ""))      # 螺壳引擎的包不带 Python，配方里可以没有这两项
         self.engine_site = os.path.join(self.engine_app, eng.get("site", ""))
         # 配件装到哪：正式 ~/Applications（输入法 ~/Library/Input Methods）；实验室构建装在自己的环境目录里，不碰本机用户的
@@ -197,21 +200,35 @@ class Hub:
         self.worker_hold_until = 0.0           # 内存压力 critical 之后这段时间不起专用模型工作进程（issue #11）
         self.last_base_use = time.time()
         self.smoke_running = False      # 冒烟检查进行中：闲置卸载不许动底座
+        # 新的冒烟检查要来了：下完了模型或引擎包（引擎重启、重新检查还没做完），或者界面刚点了「重新检查」。
+        # 这期间 /status 不报上一次的结论（smoke_status），不然界面会把旧的「没通过」当成这一次的
+        self.smoke_due = False
         self.unload_on_next_score = False
-        self.manifests = self.scan_accessories()
+        # 单独安装的配件扫到时核签名（H8 静态那层）：正式版、开发实例都核，普通的实验室实例不核（评测要跑本地出的未签名配件，它也不占装着的螺壳的 socket）。
+        # 开发版、实验室构建（自己的 bundle id 以 .dev/.lab 结尾）才认环境目录里的本机放行名单；正式版不读它
+        # 没收的单独安装的配件：路径、bundle id、名字、类型、原因类别。/status 的 accessories_rejected 原样给出（排查用），
+        # POST /uninstall 认它（核不过的也能卸：只删那个 .app），升级时找旧副本也看它；本体的「应用」页自己另核一遍，不读这份
+        self.rejected: list = []
+        self.accessories_lock = threading.RLock()   # 扫清单和写 manifests 一起做：后台核完触发的重扫不会被更早开始的一次扫描盖掉
+        self.signatures = accessories.Signatures(
+            background=True, on_change=self._signatures_checked, log=self.log,
+            dev_allow=(lambda app, bid: accessories.dev_allowed(app, bid, env_dir)) if accessories.dev_build() else None,
+        ) if self.real_data else None
+        self.refresh_accessories()
         self.stop_event = threading.Event()
         self.started = time.time()
         self.phase = "starting"       # starting / running / stopped：启动期间任务层只答 /status，别的 503
         self.state_path = os.path.join(env_dir, "state.json")
         self.state = self._load_state()
-        self.user_models = endpoint_mod.UserModels(env_dir, model_dir, self.log)
         self.endpoint = endpoint_mod.Endpoint(self)
         self.socket_path: Optional[str] = None      # serve() 起来后由 __main__ 填，空闲任务的环境里给 LUOKE_HUB_SOCKET
         self.jobs = idle_jobs.IdleJobs(now=self.dispatcher.now, quiet=self.dispatcher.quiet, background_state=self.dispatcher.background_state,
                                        busy=self._jobs_busy,
                                        on_change=lambda accessory: setattr(self.dispatcher, "idle_job_accessory", accessory),
                                        state=self.state, save_state=self._save_state, log=self.log,
-                                       socket_path=lambda: self.socket_path, logs_dir=os.path.join(env_dir, "logs", "jobs"))
+                                       socket_path=lambda: self.socket_path, logs_dir=os.path.join(env_dir, "logs", "jobs"),
+                                       ui_language=self.ui_language)
+        self.jobs.on_signature_changed = self.signatures.forget if self.signatures else None
         self._manifest_rescan_at = 0.0
         self.dispatcher.power_mode = self.settings["power_mode"]
         self._set_battery_mode(self.settings.get("battery_mode") if self.settings.get("battery_mode") in BATTERY_MODES
@@ -226,6 +243,8 @@ class Hub:
         self.smoke_failed: Optional[str] = None
         self.engine_crashes: deque = deque(maxlen=20)   # 崩溃时刻；打断不算
         self.breaker: Optional[str] = None               # 熔断原因；熔断后不再重启引擎
+        # 引擎的内存上限放不下底座（fit_ceiling）：{"ceiling_gb", "need_gb", "model"}；生成任务答内存不够，不去加载。上限调回放得下就清掉
+        self.memory_refused: Optional[dict] = None
         self.engine_error: Optional[str] = None          # 最近一次引擎没起来的原因（起来了就清掉）；/status 带出去，菜单照实说
         self.smoke_after_recovery = False               # 开机时引擎没起来：等 _check_engine 把它拉起来以后补做冒烟检查（只这一次）
         self.restarting = threading.Lock()
@@ -308,13 +327,139 @@ class Hub:
         真实装着的配件——还没迁走的旧「螺壳记忆.app」带着 learn 空闲任务、{memory} 指真实的 mem.db，安静时刻就会被实验室拉起
         （2026-10-16 gateway 集成测试发现，10-19 用 main 复现）；邮件助手、输入法的清单也会混进来。"""
         bundled = self.real_data or bool(os.environ.get("LUOKE_HOME"))
+        rejected: list = []
         if not self.real_data:
-            return accessories.installed(only=self.accessory_dirs, hub=accessories.hub_app(), bundled=bundled)
-        return accessories.installed(self.accessory_dirs, bundled=bundled)
+            out = accessories.installed(only=self.accessory_dirs, hub=accessories.hub_app(), bundled=bundled, rejected=rejected)
+        else:
+            out = accessories.installed(self.accessory_dirs, bundled=bundled, signatures=self.signatures, rejected=rejected)
+        new = [r for r in rejected if r not in (self.rejected or [])]
+        for r in new:
+            self.log(f"accessory not accepted: reason={r['reason']} accessory={r['accessory']} bundle_id={r['bundle_id']} path={r['path']}")
+        self.rejected = rejected
+        return out
+
+    def refresh_accessories(self) -> None:
+        """重扫配件，结果写进 manifests、rejected。整个过程拿着锁：两次扫描交错时（启动那次扫描还没写回，后台核完触发的重扫先写了），
+        晚开始的那次一定最后写，核过的配件不会被一份更旧的结果盖掉、要等下一轮 60 秒才出现"""
+        with self.accessories_lock:
+            self.manifests = self.scan_accessories()
+
+    def _rejected_copy(self, item: dict, name: str) -> Optional[dict]:
+        """升级时旧版核不过（或者核的时候在变）：不在 manifests 里，从 rejected 里找它的旧路径，一样先结束旧进程、挪进 previous.noindex。
+        先按 bundle id 找，再按名字；螺壳里带的（bundled）不算"""
+        cands = [r for r in (self.rejected or []) if r.get("reason") != "bundled" and r.get("path")]
+        r = (next((r for r in cands if item.get("bundle_id") and r.get("bundle_id") == item.get("bundle_id")), None)
+             or next((r for r in cands if r.get("accessory") == (item.get("accessory") or name)), None))
+        return {"_app": r["path"], "version": None, "bundle_id": r.get("bundle_id")} if r else None
+
+    def rejected_for(self, accessory: str, app: Optional[str]) -> list:
+        """POST /uninstall 要卸的那一份是不是核不过的：按名字找，给了 app 就只要真实路径是它的那一份。bundled（螺壳里带着同一个
+        bundle id 的旧副本）、changed（正在变，可能正在装）不在此列"""
+        out = []
+        for r in self.rejected or []:
+            if r.get("reason") in ("bundled", "changed") or not r.get("path"):
+                continue
+            if r.get("accessory") != accessory:
+                continue
+            if not app or os.path.realpath(r["path"]) == os.path.realpath(app):
+                out.append(r)
+        return out
+
+    def uninstall_rejected(self, accessory: str, found: list, dry_run: bool) -> dict:
+        """卸核不过的配件：只删那个 .app（先按路径结束里面在跑的进程）。不按它的清单删数据、不跑它的命令、不碰 previous.noindex 里
+        按 bundle id 认的旧版、不注销别处的同 bundle id 副本：清单是谁写的说不准，名字、bundle id、数据路径都可能是冒用正版的。
+        答复的形状和正常卸载一样（data 空、forget null），另带 rejected（原因类别）和 apps（这次删的全部 .app）"""
+        paths = list(dict.fromkeys(r["path"] for r in found))
+        own = accessories.hub_app()
+        dirs = {os.path.realpath(d) for d in accessories.DEFAULT_DIRS + list(self.accessory_dirs or [])}
+        for p in paths:     # rejected 本来就只有扫描目录下的 .app：这里再挡一次，主控自己不删
+            if (not p.endswith(".app") or os.path.realpath(os.path.dirname(os.path.normpath(p))) not in dirs
+                    or (own and os.path.realpath(p) == os.path.realpath(own))):
+                raise BadRequest("invalid_request", f"不能卸载 {p}")
+        first = found[0]
+        result = {"accessory": accessory, "name": first.get("accessory") or accessory, "type": first.get("type") or "app",
+                  "bundle_id": first.get("bundle_id"), "app": paths[0], "apps": paths, "previous": None, "previous_copies": [],
+                  "data": [], "forget": None, "can_forget": False, "memory_needed_by": [], "rejected": first.get("reason"),
+                  "dry_run": dry_run, "removed": [], "forgot": None, "cleanup": None, "killed": 0, "errors": []}
+        if dry_run:
+            return result
+        for p in paths:
+            result["killed"] += accessories.terminate_app_processes(p)
+            try:
+                apps.remove_app(p)
+                result["removed"].append(p)
+            except OSError as e:
+                result["errors"].append(f"{p}：{e}")
+        return result
+
+    UNINSTALL_WAIT = 60.0       # /uninstall 等签名核完最多等多久（本体 dry_run 的超时是 150 秒）
+
+    @staticmethod
+    def _uninstall_target_known(current: Optional[dict], want_app: Optional[str]) -> bool:
+        """清单里有要卸的这一份（给了 app 就要路径对得上）"""
+        if current is None:
+            return False
+        if not want_app:
+            return True
+        return bool(current.get("_app")) and os.path.realpath(current["_app"]) == os.path.realpath(want_app)
+
+    def _settle_signatures(self, timeout: Optional[float] = None) -> None:
+        """等后台的签名核完（最多 timeout 秒），每核完一批重扫一次：重扫可能又排上新装的，再等"""
+        deadline = time.time() + (self.UNINSTALL_WAIT if timeout is None else timeout)
+        while self.signatures and self.signatures.busy() and time.time() < deadline:
+            self.signatures.wait_idle(deadline - time.time())
+            self.refresh_accessories()
+
+    def uninstall_request(self, b: dict) -> dict:
+        """POST /uninstall（调用方已核过是本体）：核不过的那一份只删 .app（uninstall_rejected），别的照 accessories.uninstall。错误抛 BadRequest"""
+        self.refresh_accessories()
+        target = str(b.get("accessory") or "")
+        want_app = str(b.get("app") or "") or None      # 本体给了要卸的是哪一份（.app 路径）：同名的有好几份时不会卸错
+        dry_run = bool(b.get("dry_run", False))
+        current = accessories.by_accessory(self.manifests, target)
+        found = self.rejected_for(target, want_app)
+        if not found and not self._uninstall_target_known(current, want_app) and self.signatures and self.signatures.busy():
+            # 主控刚起来、签名还在核：要卸的那份既不在清单里也不在 rejected 里。等核完再答，不答「没装」（「卸载全部」会停在它上面）
+            self.log(f"uninstall {target}: waiting for signature checks")
+            self._settle_signatures()
+            current = accessories.by_accessory(self.manifests, target)
+            found = self.rejected_for(target, want_app)
+        if found and (want_app or current is None):     # 核不过的那一份：只删 .app，不删数据、不跑它的命令
+            r = self.uninstall_rejected(target, found, dry_run)
+            if not dry_run:
+                self.refresh_accessories()
+                self.log(f"uninstalled rejected {target}: removed {len(r['removed'])} path(s)" + (f", errors {r['errors']}" if r['errors'] else ""))
+            return r
+        if want_app and (current is None or current.get("_helper") or not current.get("_app")
+                         or os.path.realpath(current["_app"]) != os.path.realpath(want_app)):
+            raise BadRequest("unsupported", f"没装这一份 {target}：{want_app}")
+        self.check_uninstall_data(bool(b.get("data", False)), dry_run)   # 实验室实例 HOME 没隔离时不删数据（先于停进程）
+        previous = os.path.join(self.env_dir, "previous.noindex")
+        plan = accessories.uninstall_plan(self.manifests, target, preview_forget=False, previous_dir=previous)   # 先校验，再停它的任务
+        if plan.get("code"):
+            raise BadRequest(plan["code"], plan.get("error") or plan["code"])
+        if not dry_run:
+            self.jobs.stop_accessory(target)   # 它的空闲任务（learn 等）正在跑就先停，别在删目录的时候写
+            self.release_accessory(target)
+        r = accessories.uninstall(self.manifests, target, data=bool(b.get("data", False)),
+                                  forget=bool(b.get("forget", False)), dry_run=dry_run, previous_dir=previous)
+        if r.get("code"):
+            raise BadRequest(r["code"], r.get("error") or r["code"])
+        if not dry_run:
+            if plan["app"] is None:           # 本体里的应用：没有 .app 可删，这里只记停用
+                self.set_enabled(target, False)
+            self.refresh_accessories()
+            self.log(f"uninstalled {target}: removed {len(r['removed'])} path(s)" + (f", errors {r['errors']}" if r['errors'] else ""))
+        return r
+
+    def _signatures_checked(self) -> None:
+        """后台核完一个配件的签名：马上重扫，核过的不用等下一轮 60 秒"""
+        self.refresh_accessories()
 
     # ---- 认配件：主控不核配件的版本，配件发版的 CI 把质量底线；配件清单写了 min_core 的，主控够新才放行 ----
     def version_accepted(self, name: str, version: str) -> bool:
-        """认得这个配件就放行，哪一版都行：配方里有它（任务归它、或 verified 里有它）、或者装着它。实验室实例都放行。"""
+        """认得这个配件就放行，哪一版都行：配方里有它（任务归它、或 verified 里有它）、或者装着它。实验室实例都放行。
+        "装着它"只看 self.manifests：单独安装的配件核过签名才进得去（scan_accessories），核不过的清单造不出一个认得的名字。"""
         if self.lab or name == "luoke-core":
             return True
         return (name in self.recipe.verified or any(t.get("accessory") == name for t in (self.recipe.tasks or {}).values())
@@ -380,13 +525,23 @@ class Hub:
                 self.log(f"tier change: cannot download {base}: {e.message}")
             return
         self.pending_tier = None
-        self.tier_name = name
-        self.tier = self.recipe.tier(name)
-        self.dispatcher.tier = self.tier
-        self.base_name = self.recipe.base_for(name)
-        self._drop_stale_embed_workers()
+        self.switch_tier(name)
         if not self.engine_missing():
             threading.Thread(target=self.restart_engine, daemon=True).start()
+
+    def tier_params(self, name: str) -> dict:
+        """档的参数，引擎的上限（guard_gb）按这台机器的内存算。用户选了和这台机器不同的档、实验室按某一档跑（--tier，出版评测）：
+        内存再封在那一档的标称内存，和那一档的机器上一样（128 GB 机器选 32 GB 档是 25，不是 107.5；大内存的评测机评 32 GB 档也是 25）"""
+        return self.recipe.tier(name, self.mem_gb, at_tier=bool(self.lab_tier) or name != self.memory_tier)
+
+    def switch_tier(self, name: str) -> None:
+        """换到这一档：档的参数、调度、底座；引擎的上限跟着换，调用方接着重启引擎时按新档的起（再由 apply_budget 扣专用模型，
+        和刚起来时一样）"""
+        self.tier_name, self.tier = name, self.tier_params(name)
+        self.dispatcher.tier = self.tier
+        self.engine.guard_gb = self.tier["guard_gb"]
+        self.base_name = self.recipe.base_for(name)
+        self._drop_stale_embed_workers()
 
     def restart_engine(self) -> None:
         """底座变了就重启引擎（它只在启动时发现模型），再做冒烟检查。串行：连着换两次档时，第二次等第一次做完再按当时的底座重启
@@ -418,6 +573,14 @@ class Hub:
         self.settings["background_on_battery"] = mode == "normal"
         self.dispatcher.battery_mode = mode
 
+    def ui_language(self) -> Optional[str]:
+        """界面语言：本体说过的（settings）为准；没说过照主控自己的 LUOKE_LANG；都没有是 None（应用按中文）"""
+        got = self.settings.get("ui_language")
+        if got in UI_LANGUAGES:
+            return got
+        env = os.environ.get("LUOKE_LANG")
+        return env if env in UI_LANGUAGES else None
+
     def update_settings(self, patch: dict) -> dict:
         """主控本体（菜单栏）改设置：功耗档、用电池时是否运行后台、用户选的档。立即生效并落盘。"""
         if "tier" in patch:
@@ -431,6 +594,10 @@ class Hub:
             new = want or self.memory_tier
             if new != self.tier_name:
                 self.apply_tier(new)
+        if "ui_language" in patch:
+            if patch["ui_language"] not in UI_LANGUAGES:
+                raise BadRequest("invalid_request", "ui_language 只能是 " + " / ".join(UI_LANGUAGES))
+            self.settings["ui_language"] = patch["ui_language"]
         if "power_mode" in patch:
             if patch["power_mode"] not in ("full", "balanced", "quiet"):
                 raise BadRequest("invalid_request", "power_mode 只能是 full / balanced / quiet")
@@ -602,6 +769,7 @@ class Hub:
                 self._after_downloads(manifest, done_names)
             except Exception as e:  # noqa: BLE001  收尾出错也要接着看队列，不然排着的请求没人管
                 self.log(f"after downloads failed: {type(e).__name__}: {str(e)[:200]}")
+            self.smoke_due = False       # 收尾做完：要重新检查的已经出了结论；没重启引擎的（引擎包没装上、只装了应用），存着的结论照旧算数
             # 收尾（重启引擎、冒烟检查，十几秒）期间进来的请求：接着下（11-26 从 beta1.1 升上来时点输入法「升级」卡在 0%：之前线程还活着却不再看队列，
             # start_downloads 把请求排进去就没人读，一直 queued）。最后一次看队列和标记线程结束在同一把锁里，不留窗口
             with self.download_lock:
@@ -636,7 +804,7 @@ class Hub:
                         app = download.install_app_zip(os.path.join(staged, zips[0]), dest, expect_name=pkg["app"], rename_if_bundle=pkg["bundle_id"], register=False,
                                                        verify=not self.lab or self.real_data)
                     else:
-                        old = accessories.by_accessory(self.manifests, item.get("accessory") or n)
+                        old = accessories.by_accessory(self.manifests, item.get("accessory") or n) or self._rejected_copy(item, n)
                         if old and old.get("_bundled"):
                             raise download.DownloadError(f"{n} 在主控里，不再单独装，清单不该有这一项")
                         im = item.get("type") == "input-method"
@@ -655,6 +823,8 @@ class Hub:
                         self.log(f"upgrade {n}: stopped {stale} process(es) still running the replaced copy" + ("; relaunched input method" if im else ""))
                     d["installed"] = app
                     self.log(f"installed {n} -> {app}")
+                if kind in ("model", "engine"):
+                    self.smoke_due = True       # 先于 done：界面一看到下完，/status 就已经不报旧结论
                 d["state"] = "done"
                 self.log(f"downloaded {n} ({d['total'] / 2**30:.1f} GB)")
             except Exception as e:  # noqa: BLE001
@@ -663,14 +833,11 @@ class Hub:
                 self.log(f"download failed {n}: {d['error']}")
 
     def _after_downloads(self, manifest: dict, names: list) -> None:
-        self.manifests = self.scan_accessories()
+        self.refresh_accessories()
         if self.pending_tier and self._base_present(self.recipe, self.model_dir, self.pending_tier):
             name, self.pending_tier = self.pending_tier, None     # 换档等的底座下好了：现在换（下面会重启引擎）
             self.log(f"tier {self.tier_name} -> {name} (base downloaded)")
-            self.tier_name, self.tier = name, self.recipe.tier(name)
-            self.dispatcher.tier = self.tier
-            self.base_name = self.recipe.base_for(name)
-            self._drop_stale_embed_workers()
+            self.switch_tier(name)
         if "engine" in names and self.downloads.get("engine", {}).get("state") == "done" and self.installed_engine_app():
             # 换用刚装上的引擎包：新的 Engine 对象，下面的重启用它。只看这一批：之前那批引擎的 done 一直留在 downloads 里，
             # 不看 names 的话之后每装一个应用都会停掉引擎、又不重启，守护线程按崩溃记，三次熔断（luoke-core#34）
@@ -682,7 +849,8 @@ class Hub:
             except Exception:  # noqa: BLE001
                 pass
             self.engine = Engine(self.engine_app, os.path.join(self.env_dir, "engine", self.recipe.engine["version"]), self.model_dir,
-                                 self.engine.guard_gb, self.recipe.engine.get("log_level", "warning"), self.log)
+                                 self.engine.guard_gb, self.recipe.engine.get("log_level", "warning"), self.log,
+                                 self.recipe.engine.get("serve_args"))
             self.log(f"engine package installed: {self.engine_app}")
         # 引擎只在启动时发现模型：下了模型或引擎包才重启它，再做冒烟检查（只装了配件不用；引擎包还没装上就等下次）
         if any(self.downloads[n]["state"] == "done" and manifest["items"][n].get("kind", "model") in ("model", "engine") for n in names) \
@@ -718,9 +886,45 @@ class Hub:
             if self.recipe.model(self.base_name)["wired_gb"] > usable:
                 self.log(f"budget {want} GB would evict the base; keeping {self.engine.guard_gb} GB")
                 return
-        self.engine.set_ceiling(want)
+        self.set_ceiling(want)
+
+    def set_ceiling(self, gb: float) -> bool:
+        """改引擎的内存上限，再照新上限收拾已经加载的模型（fit_ceiling）"""
+        ok = self.engine.set_ceiling(gb)
+        if ok:
+            self.fit_ceiling()
+        return ok
+
+    def fit_ceiling(self) -> None:
+        """上限改小以后，螺壳引擎不卸已经加载的模型（它的 contract §7：等下一条请求才中止），oMLX 会自己卸。底座放不下新上限，
+        主控就卸掉它，并置 memory_refused，生成请求直接答内存不够（后台 paused、用户在等 needs_user，和引擎拒绝时一样），
+        不再去加载、等引擎中止。上限调回放得下就清掉。"""
+        ceiling = self.engine.guard_gb
+        limit = float("inf") if ceiling <= 0 else ceiling      # 0 是不设上限
+        need = None
+        if self.base_name:
+            m = self.recipe.model(self.base_name)
+            need = float(m.get("size_gb", m["wired_gb"]))
+        if need is not None and need > limit:
+            if not self.memory_refused:
+                self.log(f"ceiling {ceiling} GB is below the base {self.base_name} ({need} GB): generation refused for memory")
+            self.memory_refused = {"ceiling_gb": ceiling, "need_gb": need, "model": self.base_name}
+        elif self.memory_refused:
+            self.log(f"ceiling {ceiling} GB fits the base again")
+            self.memory_refused = None
+        if not self.engine.alive():
+            return
+        if self.memory_refused and self.engine.loaded == self.base_id and self.engine.unload(self.base_id):
+            self.log(f"unloaded {self.base_id} to fit the ceiling of {ceiling} GB")
 
     # ---- 首次冒烟检查（V1 §6 第 5 步的开发版）-----------------------------------------------------------------
+    def smoke_status(self) -> Optional[dict]:
+        """/status 里的 smoke：新的检查要来了（smoke_due）就报"正在检查"，不报上一次的结论"""
+        sm = self.state.get("smoke")
+        if self.smoke_due:
+            return dict(sm or {}, ok=None, deferred=False, error=None, running=True)
+        return sm
+
     def smoke_check(self, force: bool = False) -> dict:
         """能加载、能出合法 JSON、本机速度。结果记进 state.json，同一组合、同一测量方法（SMOKE_METHOD）不重复做。"""
         combo = f"{self.recipe.engine['version']}+{self.base_name}" if self.base_name else None
@@ -946,7 +1150,7 @@ class Hub:
         if self.real_data:
             try:   # 螺壳记忆并进主控（V1 §6）：旧的单独 螺壳记忆.app 迁走；mem.db 不动
                 if accessories.migrate_old_memory_app(log=self.log):
-                    self.manifests = self.scan_accessories()
+                    self.refresh_accessories()
             except Exception as e:  # noqa: BLE001
                 self.log(f"migrate memory failed: {type(e).__name__}: {e}")
             # 回滚备份目录里的旧版：只留着，不该登记在 LaunchServices 里（luoke-ime 10-22：开发机上 previous.noindex 的输入法是登记着的）
@@ -997,50 +1201,23 @@ class Hub:
             self.model_cv.notify_all()
 
     def load_base(self) -> float:
-        """装底座（会先卸掉独占的用户模型），再把引擎的天花板还原成本档的预算（独占用户模型时放大过）。
+        """装底座，再把引擎的天花板还原成本档的预算。
         在用电池、设置是「不运行大模型」时不装（预热、换回底座、本机检查都走这里）。"""
         if self.dispatcher.no_large_model():
             raise EngineError(NO_LARGE_MODEL_MSG)
+        if self.memory_refused:
+            raise EngineError("too_large")        # 引擎的上限放不下底座（fit_ceiling）：不去加载，等上限调回
         secs = self.engine.load(self.base_id)
         self.apply_budget()
         return secs
 
-    def exclusive_ceiling_gb(self) -> float:
-        """用户模型独占引擎时给它的上限：照 oMLX 自己的 balanced 档给系统和别的应用留约 8% 内存（3–8 GB），
-        再扣掉常驻的专用模型（打分、嵌入），留 1 GB 余量。"""
-        reserve = min(8.0, max(3.0, 0.08 * self.mem_gb))
-        return round(max(0.0, self.mem_gb - reserve - self.specials_running_gb() - 1.0), 1)
-
-    def fits_alongside(self, size_gb: float) -> bool:
-        """一个用户模型能不能和现在内存里的（底座 + 已经一起放着的）同时放下：配方给引擎的上限算一道，这台机器真剩下的内存算一道。
-        放得下就一起加载、不挤底座（luoke-top 10-19 实测：3 GB 的模型把 26B 底座挤掉了，不该）。"""
-        usable = (self.tier["guard_gb"] - 2) * 0.95
-        used = 0.0
-        if self.engine.loaded and self.engine.loaded == self.base_id and self.base_name:
-            m = self.recipe.model(self.base_name)
-            used += float(m.get("size_gb", m["wired_gb"]))
-        for x in self.engine.extras:
-            um = next((u for u in self.user_models.list() if x == u["dir"] or x.endswith("/" + u["dir"])), None)
-            used += float(um["size_gb"]) if um else 0.0
-        if used + size_gb > usable:
-            return False
-        wired = machine.memory_sample().get("wired_gb")
-        if wired is None:
-            return True
-        return size_gb + 1.0 <= machine.metal_cap_gb(self.mem_gb) - wired
-
-    def is_user_model(self, model_id: Optional[str]) -> bool:
-        return bool(model_id) and any(model_id == m["dir"] or model_id.endswith("/" + m["dir"]) for m in self.user_models.list())
-
     def endpoint_models(self) -> list:
-        own = [self.base_name] if self.base_name else []
-        return own + [endpoint_mod.USER_PREFIX + m["name"] for m in self.user_models.list()]
+        return [self.base_name] if self.base_name else []
 
     def endpoint_status(self) -> dict:
         today = time.strftime("%Y-%m-%d")
         return {"enabled": bool(self.settings.get("endpoint_enabled")), "port": self.endpoint.port,
                 "want_port": self.settings.get("endpoint_port"), "models": self.endpoint_models(),
-                "user_models": self.user_models.list(),
                 "usage_today": (self.state.get("endpoint_usage") or {}).get(today, {"requests": 0, "prompt_tokens": 0, "completion_tokens": 0})}
 
     def _endpoint_usage(self, usage: Optional[dict]) -> None:
@@ -1109,17 +1286,7 @@ class Hub:
             return handler._err(503, "not_ready", "螺壳还没准备好")
         if self.dispatcher.no_large_model():
             return handler._err(503, "needs_user", NO_LARGE_MODEL_MSG)
-        if name.startswith(endpoint_mod.USER_PREFIX):
-            m = self.user_models.get(name[len(endpoint_mod.USER_PREFIX):])
-            if not m:
-                return handler._err(404, "model_not_found", f"没有登记 {name}")
-            ceiling = self.exclusive_ceiling_gb()
-            if m["size_gb"] > ceiling:
-                return handler._err(507, "too_large", f"{name} 有 {m['size_gb']} GB，这台 Mac 上独占时最多能给引擎 {ceiling:.0f} GB")
-            model_id = self.engine.resolve(m["dir"])
-            if not model_id:
-                return handler._err(503, "not_ready", "引擎还没发现这个模型（刚登记的要等引擎重启完）")
-        elif name in (self.base_name, self.base_id):
+        if name in (self.base_name, self.base_id):
             model_id = self.base_id
         else:
             return handler._err(404, "model_not_found", f"没有 {name}；GET /v1/models 看能用的")
@@ -1137,13 +1304,7 @@ class Hub:
         interrupted = self.dispatcher.user_waiting_arrived()
         if interrupted:
             self.log(f"background {interrupted.task} interrupted for endpoint")
-        user = name.startswith(endpoint_mod.USER_PREFIX)
-        # 用户模型和底座一起放得下（或已经一起放着）：一起加载，不挤底座、不占换模型的那一格；放不下才走独占：等、卸底座、换
-        alongside = user and (model_id in self.engine.extras or (self.engine.loaded != model_id and self.fits_alongside(m["size_gb"])))
-        if alongside:
-            with self.model_cv:
-                self.extra_users[model_id] = self.extra_users.get(model_id, 0) + 1
-        elif not self.acquire_model(model_id):
+        if not self.acquire_model(model_id):
             self.dispatcher.endpoint_end(0.0)
             return handler._err(503, "busy", "别的请求还在用另一个模型，稍后再试")
         cancel = threading.Event()
@@ -1152,19 +1313,12 @@ class Hub:
         gen_secs = 0.0
         try:
             try:
-                if user and not alongside:
-                    # 独占用户模型：天花板放到和用户自己 oMLX 的 balanced 档一样（留约 8% 内存），由 oMLX 的守卫最后把关；
-                    # 换回底座时 apply_budget 还原（10-19 负责人的 Flash-Next 111.55 GB 被按 93 GB 的底座预算挡了）
-                    self.engine.set_ceiling(self.exclusive_ceiling_gb())
-                (self.engine.load_extra if alongside else self.engine.load)(model_id)
+                self.engine.load(model_id)
             except EngineError as e:
                 outcome = "load_failed"
                 return handler._err(507 if str(e) == "too_large" else 503, "too_large" if str(e) == "too_large" else "engine_failed",
                                     "放不下这个模型" if str(e) == "too_large" else f"加载失败：{e}")
-            if self.is_user_model(model_id):
-                self.user_model_last_use = time.time()
-            else:
-                self.last_base_use = time.time()
+            self.last_base_use = time.time()
             stream = bool(body.get("stream"))
             payload = {k: body[k] for k in endpoint_mod.PASS_FIELDS if k in body}
             payload["model"] = model_id
@@ -1178,39 +1332,12 @@ class Hub:
             outcome = info.get("error") or (f"status_{info['status']}" if info.get("status") != 200 else "ok")
         finally:
             self.endpoint_active.pop(threading.get_ident(), None)
-            if self.is_user_model(model_id):
-                self.user_model_last_use = time.time()
-            if alongside:
-                with self.model_cv:
-                    self.extra_users[model_id] = max(0, self.extra_users.get(model_id, 0) - 1)
-            else:
-                self.release_model(model_id)
+            self.release_model(model_id)
             self._endpoint_usage(usage)
             rest = self.dispatcher.endpoint_end(gen_secs if outcome == "ok" else 0.0)
             self.log(f"endpoint chat model={name} stream={bool(body.get('stream'))} prompt_tokens={(usage or {}).get('prompt_tokens')} "
                      f"completion_tokens={(usage or {}).get('completion_tokens')} secs={time.time() - t0:.1f} outcome={outcome} "
                      f"waited={rested:.0f} rest_next={rest:.0f} power={self.dispatcher.power_mode}")
-
-    def register_user_model(self, path: str, name: Optional[str] = None) -> dict:
-        try:
-            m = self.user_models.add(path, name)
-        except (ValueError, OSError) as e:
-            raise BadRequest("invalid_request", f"登记不了：{e}")
-        threading.Thread(target=self.restart_engine, daemon=True).start()   # oMLX 只在启动时发现模型
-        return m
-
-    def remove_user_model(self, name: str) -> bool:
-        m = self.user_models.get(name)
-        if not m:
-            return False
-        model_id = self.engine.resolve(m["dir"]) if self.engine.serving() else None
-        if model_id and (self.engine.loaded == model_id or model_id in self.engine.extras):
-            with self.model_cv:
-                self.model_cv.wait_for(lambda: not self.model_users.get(model_id) and not self.extra_users.get(model_id), 600)
-            self.engine.unload(model_id)
-        ok = self.user_models.remove(name)
-        threading.Thread(target=self.restart_engine, daemon=True).start()
-        return ok
 
     def engine_missing(self) -> bool:
         return not os.path.exists(self.engine.cli)
@@ -1252,7 +1379,7 @@ class Hub:
                 self._retry_smoke()
                 self._probe_scorers()
                 if time.time() - self._manifest_rescan_at > 60:        # 新装、换装的配件：一分钟内看到它的 jobs
-                    self.manifests = self.scan_accessories()
+                    self.refresh_accessories()
                     self._manifest_rescan_at = time.time()
                 self.jobs.tick(self.enabled_manifests())
                 self._snapshot_tasks()
@@ -1311,20 +1438,7 @@ class Hub:
             self.restarting.release()
 
     def _idle_unload(self) -> None:
-        for x in list(self.engine.extras):      # 和底座一起放着的用户模型：闲了就卸，底座不动
-            if time.time() - self.user_model_last_use > endpoint_mod.USER_MODEL_IDLE_SECS and not self.extra_users.get(x):
-                if self.engine.unload(x):
-                    self.log(f"endpoint: user model {x} unloaded (idle, was alongside the base)")
         if not self.engine.loaded or self.dispatcher.job is not None or getattr(self, "smoke_running", False):
-            return
-        if self.is_user_model(self.engine.loaded):
-            # 本机端点的用户模型闲了就卸掉、换回底座（ADR 0014 修订）；还有请求在用就不动
-            loaded = self.engine.loaded
-            if time.time() - self.user_model_last_use > endpoint_mod.USER_MODEL_IDLE_SECS and not self.model_users.get(loaded):
-                if self.engine.unload(loaded):
-                    self.log(f"endpoint: user model {loaded} unloaded (idle)")
-                if self.tier.get("base_resident", True) and self.base_id:
-                    threading.Thread(target=self._reload_base, daemon=True).start()
             return
         # 16 GB 档：用户回来打字了，底座必须让路——预热租约也拦不住（打字的延迟比预热要紧；要用时再冷加载）
         if self.unload_on_next_score and not self.tier.get("base_resident", True):
@@ -1341,12 +1455,9 @@ class Hub:
             self.log(f"base unloaded (idle {idle:.0f}s, resident={self.tier.get('base_resident')})")
 
     def _battery_unload(self) -> None:
-        """在用电池、设置是「不运行大模型」：底座和端点的用户模型都卸掉（手上有请求的做完再卸）"""
+        """在用电池、设置是「不运行大模型」：底座卸掉（手上有请求的做完再卸）"""
         if not self.dispatcher.no_large_model() or self.dispatcher.job is not None:
             return
-        for x in list(self.engine.extras):
-            if not self.extra_users.get(x) and self.engine.unload(x):
-                self.log(f"model {x} unloaded: on battery, large model off by setting")
         loaded = self.engine.loaded
         if loaded and not self.model_users.get(loaded) and self.engine.unload(loaded):
             self.log(f"model {loaded} unloaded: on battery, large model off by setting")
@@ -1481,6 +1592,8 @@ class Hub:
 
     def fits_memory(self, model_name: str) -> bool:
         """两道关：配方预算装得下；这台机器现在真的还剩这么多（别的引擎占着的 wired 内存算进去，V1 §3"从不硬挤"）。"""
+        if self.memory_refused and model_name == self.base_name:
+            return False                           # 引擎的上限放不下底座（fit_ceiling）
         m = self.recipe.model(model_name)
         size = float(m.get("size_gb", m["wired_gb"]))     # 引擎按文件大小算（oMLX 的守卫看的是这个）
         usable = (self.tier["guard_gb"] - 2) * 0.95
@@ -2111,16 +2224,6 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(200, dict(hub.endpoint_status(), key=endpoint_mod.load_key(hub.env_dir)))
                 if method == "POST" and path == "/endpoint/key":
                     return self._json(200, {"key": hub.endpoint.rotate_key()})
-                if method == "POST" and path == "/endpoint/models":
-                    b = self._body()
-                    if not isinstance(b.get("path"), str):
-                        raise BadRequest("invalid_request", "要有 path")
-                    return self._json(200, hub.register_user_model(b["path"], b.get("name")))
-                if method == "POST" and path == "/endpoint/models/remove":
-                    b = self._body()
-                    if not hub.remove_user_model(str(b.get("name") or "")):
-                        raise BadRequest("invalid_request", "没有这个登记的模型")
-                    return self._json(200, {})
                 raise BadRequest("invalid_request", f"没有 {method} {path}")
             if path.startswith("/tasks/") and path.endswith("/v1/chat/completions") and method == "POST":
                 task = path[len("/tasks/"):-len("/v1/chat/completions")]
@@ -2204,7 +2307,7 @@ class Handler(BaseHTTPRequestHandler):
                 # 只有实验室构建才有：给标记测试和实测制造故障，正式构建不编译这些路径（V1 §1）
                 b = self._body()
                 if path == "/lab/ceiling":
-                    return self._json(200, {"ok": hub.engine.set_ceiling(float(b.get("gb", hub.tier["guard_gb"])))})
+                    return self._json(200, {"ok": hub.set_ceiling(float(b.get("gb", hub.tier["guard_gb"])))})
                 if path == "/lab/engine/kill":
                     p = hub.engine.proc
                     if p and p.poll() is None:
@@ -2213,13 +2316,20 @@ class Handler(BaseHTTPRequestHandler):
                 raise BadRequest("invalid_request", f"没有这个实验室端点：{path}")
             if method == "GET" and path == "/accessories":
                 hub.check_accessory(acc)
-                hub.manifests = hub.scan_accessories()
+                hub.refresh_accessories()
                 return self._json(200, {"contract": 1, "accessories": accessories.public_list(hub.manifests, hub.helpers_off())})
             if method == "POST" and path == "/smoke":          # 首次运行 / 设置页的「重新检查」：只有主控自己的界面能调；在后台做，界面轮询 /status 的 smoke
                 self.require_hub(acc, "只有主控能发起冒烟检查")
                 if getattr(hub, "smoke_running", False):
                     return self._json(200, {"started": False, "running": True})
-                threading.Thread(target=lambda: hub.smoke_check(force=True), daemon=True).start()
+                hub.smoke_due = True      # 先于回答：界面拿到 started 以后再看 /status，就不会是上一次的结论
+
+                def recheck():
+                    try:
+                        hub.smoke_check(force=True)
+                    finally:
+                        hub.smoke_due = False
+                threading.Thread(target=recheck, daemon=True).start()
                 return self._json(200, {"started": True})
             if method == "POST" and path == "/accessories/enable":      # 开启本体里的应用（ADR 0022）：只有主控自己的界面能调
                 self.require_hub(acc, "只有主控能启用配件")
@@ -2276,7 +2386,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, r)
             if method == "POST" and path == "/accessories/reregister":   # 输入法切不过去时的「重新登记」（luoke-ime#15）：只有主控自己的界面能调
                 self.require_hub(acc, "只有主控能重新登记配件")
-                hub.manifests = hub.scan_accessories()
+                hub.refresh_accessories()
                 r = accessories.reregister(hub.manifests, str(self._body().get("accessory") or ""))
                 if r.get("code"):
                     raise BadRequest(r["code"], r.get("error") or r["code"])
@@ -2284,7 +2394,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, r)
             if method == "POST" and path == "/accessories/restart":   # 输入法变灰时的「重新启动」（luoke-ime#18）：只有主控自己的界面能调
                 self.require_hub(acc, "只有主控能重新启动配件")
-                hub.manifests = hub.scan_accessories()
+                hub.refresh_accessories()
                 r = accessories.restart_input_method(hub.manifests, str(self._body().get("accessory") or ""))
                 if r.get("code"):
                     raise BadRequest(r["code"], r.get("error") or r["code"])
@@ -2292,7 +2402,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, r)
             if path in ("/accessories/previous", "/accessories/rollback"):   # 配件回滚（issue #12）：同卸载，只有主控自己的界面能调
                 self.require_hub(acc, "只有主控能换回配件的上一版")
-                hub.manifests = hub.scan_accessories()
+                hub.refresh_accessories()
                 previous = os.path.join(hub.env_dir, "previous.noindex")
                 if method == "GET" and path == "/accessories/previous":
                     out = []
@@ -2311,34 +2421,13 @@ class Handler(BaseHTTPRequestHandler):
                     r = accessories.rollback(hub.manifests, target, previous, verify=not hub.lab or hub.real_data)
                     if r.get("code"):
                         raise BadRequest(r["code"], r.get("error") or r["code"])
-                    hub.manifests = hub.scan_accessories()
+                    hub.refresh_accessories()
                     hub.log(f"rolled back {target}: {r['from']} -> {r['to']}, stopped {r['killed']} process(es)")
                     return self._json(200, {"accessory": target, "from": r["from"], "to": r["to"], "type": r["type"],
                                             "bundle_id": r.get("bundle_id")})
             if method == "POST" and path == "/uninstall":      # 只有主控自己的界面能调（配件不能卸别的配件，V1 §6）
                 self.require_hub(acc, "只有主控能卸载配件")
-                b = self._body()
-                hub.manifests = hub.scan_accessories()
-                target = str(b.get("accessory") or "")
-                dry_run = bool(b.get("dry_run", False))
-                hub.check_uninstall_data(bool(b.get("data", False)), dry_run)   # 实验室实例 HOME 没隔离时不删数据（先于停进程）
-                previous = os.path.join(hub.env_dir, "previous.noindex")
-                plan = accessories.uninstall_plan(hub.manifests, target, preview_forget=False, previous_dir=previous)   # 先校验，再停它的任务
-                if plan.get("code"):
-                    raise BadRequest(plan["code"], plan.get("error") or plan["code"])
-                if not dry_run:
-                    hub.jobs.stop_accessory(target)   # 它的空闲任务（learn 等）正在跑就先停，别在删目录的时候写
-                    hub.release_accessory(target)
-                r = accessories.uninstall(hub.manifests, target, data=bool(b.get("data", False)),
-                                          forget=bool(b.get("forget", False)), dry_run=dry_run, previous_dir=previous)
-                if r.get("code"):
-                    raise BadRequest(r["code"], r.get("error") or r["code"])
-                if not dry_run:
-                    if plan["app"] is None:           # 本体里的应用：没有 .app 可删，这里只记停用
-                        hub.set_enabled(target, False)
-                    hub.manifests = hub.scan_accessories()
-                    hub.log(f"uninstalled {target}: removed {len(r['removed'])} path(s)" + (f", errors {r['errors']}" if r['errors'] else ""))
-                return self._json(200, r)
+                return self._json(200, hub.uninstall_request(self._body()))
             self._error("invalid_request", f"没有这个端点：{method} {path}")
         except BadRequest as e:
             extra = dict(getattr(e, "extra", {}) or {})
@@ -2400,11 +2489,12 @@ class Handler(BaseHTTPRequestHandler):
                 "engine_alive": hub.engine.alive(), "engine_ready": hub.engine.serving(), "engine_port_ok": hub.engine.owns_port(),
                 "interactive": d.interactive(), "quiet": d.quiet(), "background": {"state": state, "reasons": reasons},
                 "job": d.job.task if d.job else None, "scorers": {k: v.state for k, v in hub.scorers.items()},
-                "ceiling_gb": hub.engine.guard_gb, "smoke": hub.state.get("smoke"), "settings": dict(hub.settings),
+                "ceiling_gb": hub.engine.guard_gb, "memory_refused": hub.memory_refused, "smoke": hub.smoke_status(), "settings": dict(hub.settings),
                 "power": {"on_ac": d.on_ac, "low_power": d.low_power, "thermal": d.thermal},
                 "breaker": hub.breaker, "engine_crashes": len(hub.engine_crashes),
                 "engine_missing": hub.engine_missing(), "engine_error": hub.engine_error,
                 "resident": hub.state.get("resident", {}), "exited": hub.state.get("exited", {}),
+                "accessories_rejected": list(getattr(hub, "rejected", None) or []),
                 "downloads": hub.downloads, "needed_downloads": hub.needed_downloads(), "jobs": hub.jobs.status(),
                 "release": hub.release_tag(), "endpoint": hub.endpoint_status(),
                 "queue": hub.queue_status(), "output": hub.output_status(),
@@ -2445,9 +2535,6 @@ class Handler(BaseHTTPRequestHandler):
         job = None
         if priority == "background":
             acc_name = getattr(self, "accessory_name", None)
-            if hub.is_user_model(hub.engine.loaded):
-                # 引擎在给本机端点的用户模型用（ADR 0014 修订）：后台等它闲下来、换回底座
-                raise BadRequest("busy", "引擎在给本机端点用，后台稍后再来", 60, reason="endpoint")
             # 空闲任务的请求碰上功耗间歇：挂着等它过去（最多 IDLE_JOB_REST_HOLD_SECS），不拒绝——拒了它就退出（10-15 learn 遇到过），
             # 免了间歇静音档又管不住它（10-25 负责人：静音档风扇猛转，是邮件助手的 clean 连着发）
             if acc_name is not None and acc_name == d.idle_job_accessory:
@@ -2471,7 +2558,8 @@ class Handler(BaseHTTPRequestHandler):
             if d.no_large_model():
                 raise BadRequest("needs_user", NO_LARGE_MODEL_MSG, 60, reason="battery_no_large_model")
             if not fits:
-                raise BadRequest("needs_user", "内存不够加载底座", 60)
+                raise BadRequest("needs_user", "内存不够加载底座" + (f"：内存上限 {hub.memory_refused['ceiling_gb']:g} GB 放不下"
+                                                                   if hub.memory_refused else ""), 60)
             cancel = threading.Event()
         # 从这里开始流式：排队、冷加载都发进度事件
         self._sse_start()

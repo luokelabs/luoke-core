@@ -165,7 +165,9 @@ struct HostedTool {
 
     /// 工具进程的环境只有这几样（扫描仓库 docs/host-interface.md §2）；开发版、实验室加上自己主控的 socket
     static func environment(_ accessory: String) -> [String] {
-        var env = ["HOME=\(NSHomeDirectory())", "TMPDIR=\(FD.userTempDir())", "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LANG=en_US.UTF-8"]
+        // LANG 只是给程序的字符编码；界面语言是 LUOKE_LANG（zh / en），工具每次请求起一次，换了语言下一次就是新的
+        var env = ["HOME=\(NSHomeDirectory())", "TMPDIR=\(FD.userTempDir())", "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LANG=en_US.UTF-8",
+                   "\(UILanguage.environmentKey)=\(UILanguage.current)"]
         if BundledApps.developmentBuild { env.append("LUOKE_HUB_SOCKET=\(AppInfo.socketPath)") }
         if let off = BundledApps.offVariable(accessory) { env.append(off) }
         return env
@@ -352,6 +354,67 @@ enum CodeSigning {
     static func requirement(identifier: String?, team: String) -> String {
         "anchor apple generic" + (identifier.map { " and identifier \"\($0)\"" } ?? "") + " and certificate leaf[subject.OU] = \"\(team)\""
             + " and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13]"
+    }
+
+    /// 单独安装的配件（`~/Applications`、`~/Library/Input Methods` 里的 .app）扫到时核的要求：和装的时候核的是同一条，
+    /// 苹果的证书链、Developer ID、螺壳实验室的团队、清单里的 bundle id、公证过。主控（Python）扫描时用的是逐字一样的一条，
+    /// 两边各有一条测试钉住它。团队写死，不跟着螺壳自己的签名走：开发版是临时签名，但用户装的配件照样是正式签的
+    static let accessoryTeam = Updater.teamID
+    static func accessoryRequirement(identifier: String) -> String {
+        requirement(identifier: identifier, team: accessoryTeam) + " and notarized"
+    }
+
+    /// 核一个停着的 .app（扫配件时用）：整包的签名完整（连嵌套的代码）、合 `accessoryRequirement`、签名盖着的 Info.plist 里
+    /// bundle id 就是 `identifier`、公证票据钉在包上。过了是 nil，不过是原因类别（和主控那边同一套）：`unsigned`（没签名、签名坏了、
+    /// 文件被改过）、`identifier`（bundle id 不合规矩或和清单不符）、`team`（不是螺壳实验室签的）、`notarized`（团队对，但不是
+    /// Developer ID 签的、没公证或者票据没钉上）。
+    /// `allowed`：开发版的本机放行名单（主程序的 cdhash，小写十六进制）。在名单里的只要求签名完整、标识对，不要求团队和公证
+    static func staticProblem(app: URL, identifier: String, allowed: Set<String> = []) -> String? {
+        guard validBundleID(identifier) else { return "identifier" }      // 要拼进要求里：带引号的能拼出 `or ...`
+        var s: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(app as CFURL, SecCSFlags(), &s) == errSecSuccess, let s else { return "unsigned" }
+        var info: CFDictionary?
+        guard SecCodeCopySigningInformation(s, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+              let dict = info as? [String: Any] else { return "unsigned" }
+        guard dict[kSecCodeInfoIdentifier as String] != nil else { return "unsigned" }
+        let signedID = dict[kSecCodeInfoIdentifier as String] as? String
+        let plistID = (dict[kSecCodeInfoPList as String] as? [String: Any])?["CFBundleIdentifier"] as? String
+        // 原因的先后和主控（download.check_app）一样：签名坏了 → 不是我们的团队 → 签名标识不对 → 没公证；都过了再看 Info.plist 的 bundle id、票据。
+        // 先只核完整（Security 先比要求、后核资源：一起核的话，改过清单的 ad-hoc 包报的是要求不合，不是被改过）
+        let flags = SecCSFlags(rawValue: kSecCSCheckAllArchitectures | kSecCSStrictValidate | kSecCSCheckNestedCode)
+        switch SecStaticCodeCheckValidity(s, flags, nil) {
+        case errSecSuccess: break
+        default: return "unsigned"
+        }
+        if plistID == identifier, let cd = dict[kSecCodeInfoUnique as String] as? Data,
+           allowed.contains(cd.map { String(format: "%02x", $0) }.joined()) {
+            return nil              // 放行名单里的：和主控一样，只看签名完整、cdhash、Info.plist 的 bundle id
+        }
+        var req: SecRequirement?
+        guard SecRequirementCreateWithString(accessoryRequirement(identifier: identifier) as CFString, SecCSFlags(), &req) == errSecSuccess,
+              let req else { return "identifier" }
+        switch SecStaticCodeCheckValidity(s, flags, req) {
+        case errSecSuccess:
+            guard plistID == identifier else { return "identifier" }
+            return stapledTicket(app) ? nil : "notarized"
+        case errSecCSReqFailed:
+            if dict[kSecCodeInfoTeamIdentifier as String] as? String != accessoryTeam { return "team" }
+            return signedID == identifier ? "notarized" : "identifier"
+        default: return "unsigned"
+        }
+    }
+
+    /// bundle id 只认字母数字开头、字母数字点横线（和主控一样）
+    static func validBundleID(_ id: String) -> Bool {
+        guard let first = id.unicodeScalars.first, first.isASCII, CharacterSet.alphanumerics.contains(first) else { return false }
+        return id.unicodeScalars.allSatisfy { $0.isASCII && (CharacterSet.alphanumerics.contains($0) || $0 == "." || $0 == "-") }
+    }
+
+    /// 公证票据钉在包上（staple 写成 Contents/CodeResources，非空的普通文件），和装的时候一样：没网时也核得过
+    static func stapledTicket(_ app: URL) -> Bool {
+        var st = stat()
+        guard lstat(app.appendingPathComponent("Contents/CodeResources").path, &st) == 0 else { return false }
+        return (st.st_mode & S_IFMT) == S_IFREG && st.st_size > 0
     }
 
     /// 签名里的版本（编进程序的 Info.plist，签名盖着它）和螺壳打包时记下的一样

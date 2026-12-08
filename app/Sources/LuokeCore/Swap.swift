@@ -66,6 +66,11 @@ enum Swap {
       OWN=0:0; [ $ROOT = 1 ] || OWN="$(/usr/bin/id -u):$(/usr/bin/id -g)"
       /usr/sbin/chown -R "$OWN" "$NEW" && /bin/chmod -R go-w "$NEW" && /usr/bin/find "$NEW" ! -type l -exec /bin/chmod -N {} + || fail "新版没能准备好（改不了属主）"
       /usr/bin/codesign --verify --deep --strict -R "$REQ" "$NEW" || fail "新版的签名不对，没有换。原来的螺壳照常能用"
+    else
+      # 不要密码的这条路换的就是暂存处那份：换之前照样按要求核（螺壳自己的 Team、Developer ID、bundle id），不是「有个有效签名」就换
+      [ -n "$REQ" ] || fail "新版没能准备好（没有核签名的要求）"
+      [ ! -L "$NEW" ] && [ -d "$NEW" ] || fail "新版没能准备好（暂存的那份不在）"
+      /usr/bin/codesign --verify --deep --strict -R "$REQ" "$NEW" || fail "新版的签名不对，没有换。原来的螺壳照常能用"
     fi
     OLD=""; OLDMV=""
     if [ -n "$CUR" ] && [ -e "$CUR" ]; then

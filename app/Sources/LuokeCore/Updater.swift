@@ -55,8 +55,11 @@ enum Updater {
 
     /// notes：GitHub 发布页的正文（markdown），窗口里只列「## 更新说明」这一节
     /// mirrored：这一版是从 GitLab 镜像查到的（GitHub 连不上），下载时先试镜像的地址
+    /// localApp：这一版在用户打开的安装盘上（MountedUpgrade），不用下载，从这份换
     struct Found {
         let tag: String; let page: String; let manifest: [String: Any]; var notes: String = ""; var mirrored = false
+        var localApp: URL? = nil
+        var builtAt: Double { (manifest["built_at"] as? NSNumber)?.doubleValue ?? 0 }
         var hubSize: Int64? {
             let hub = (manifest["items"] as? [String: Any])?["hub"] as? [String: Any]
             return ((hub?["files"] as? [[String: Any]])?.first?["size"] as? NSNumber)?.int64Value
@@ -256,6 +259,25 @@ enum Updater {
         }
     }
 
+    /// 用户打开的安装盘上的那一份（MountedUpgrade）：不下载、不挂载。盘是用户挂的，提示以后可能被推出、换成别的盘、被改，
+    /// 所以换上去的那一份（暂存处拷好的）按盘上那份的标准再核一遍：公证和我们的 Team（notarizationCheck）、bundle id、
+    /// 发布清单就是页面上那一版且比现在新（MountedUpgrade.stagedProblem）。对不上就不换。不卸盘；失败时只删暂存的那份
+    static func install(localApp app: URL, to tag: String, verified: @escaping () -> Void,
+                        confirm: @escaping () -> Bool = { true }) throws {
+        guard FileManager.default.fileExists(atPath: app.path) else { throw Failure.other("安装盘已经推出了，没有换。重新打开安装盘再试") }
+        let bid = Bundle.main.bundleIdentifier ?? "ai.luoke.core"
+        let mine = myBuiltAt
+        do {
+            guard run(notarizationCheck.tool, notarizationCheck.arguments(app.path)).0 == 0 else { throw Failure.unverified("安装盘里的螺壳没通过苹果的安全检查") }
+            try installApp(app, to: tag, notarized: true, detach: {}, verified: verified, confirm: confirm, started: {}, recheck: { staged in
+                if let why = MountedUpgrade.stagedProblem(staged, bundleID: bid, builtAt: mine, tag: tag) { return why }
+                return run(notarizationCheck.tool, notarizationCheck.arguments(staged.path)).0 == 0 ? nil : "拷过来的螺壳没通过苹果的安全检查，没有换"
+            })
+        } catch Failure.keep(let why) {
+            throw Failure.other(why)
+        }
+    }
+
     /// notarized = false 只给开发版的测试入口（--upgrade-from-dmg）：不核公证和团队签名
     private static func installChecked(dmg: URL, to tag: String, notarized: Bool, verified: @escaping () -> Void,
                                        confirm: () -> Bool) throws {
@@ -267,20 +289,33 @@ enum Updater {
         // 改名（10-23）：internal-1026 起安装包里叫「螺壳.app」，之前叫「螺壳主控.app」；两个都认
         let app = [AppInfo.appName, AppInfo.legacyName, "螺壳", "螺壳主控"].map { URL(fileURLWithPath: mount).appendingPathComponent("\($0).app") }
             .first { FileManager.default.fileExists(atPath: $0.path) } ?? URL(fileURLWithPath: mount).appendingPathComponent("螺壳.app")
+        try installApp(app, to: tag, notarized: notarized, detach: { run("/usr/bin/hdiutil", ["detach", "-quiet", mount]) },
+                       verified: verified, confirm: confirm, started: { try? FileManager.default.removeItem(at: dmg) })
+    }
+
+    /// 两条路（下载的安装包、用户打开的安装盘）共用的后半段：核 .app 签名和团队 → 拷到暂存处再核 → detach（安装包用完了）→
+    /// 起换包脚本 → started（删下载的安装包）→ 停记忆进程、退出
+    /// recheck：对暂存的那份再核（安装盘那条路），返回不换的原因
+    private static func installApp(_ app: URL, to tag: String, notarized: Bool, detach: () -> Void, verified: @escaping () -> Void,
+                                   confirm: () -> Bool, started: () -> Void, recheck: (URL) -> String? = { _ in nil }) throws {
         let (vrc, _) = run("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.path])
         let info = run("/usr/bin/codesign", ["-dv", app.path]).1
         guard vrc == 0, !notarized || info.contains("TeamIdentifier=\(teamID)") else {
-            run("/usr/bin/hdiutil", ["detach", "-quiet", mount])
+            detach()
             throw Failure.unverified("安装包里的螺壳不是螺壳实验室签的")
         }
         // 拷到暂存处再核一次（拷坏了不换），然后 DMG 就用完了：卸下、删掉
         let staged = Installer.stagingDir.appendingPathComponent("\(AppInfo.appName).app")
         let copied = AppPlacement.copy(app, to: staged, register: false)
             && run("/usr/bin/codesign", ["--verify", "--deep", "--strict", staged.path]).0 == 0
-        run("/usr/bin/hdiutil", ["detach", "-quiet", mount])
+        detach()
         guard copied else {
             try? FileManager.default.removeItem(at: staged)
             throw Failure.other("没能把新版准备好（拷贝或核对签名没过），原来的螺壳没动")
+        }
+        if let why = recheck(staged) {
+            try? FileManager.default.removeItem(at: staged)
+            throw Failure.unverified(why)
         }
         if Installer.targetTaken { try? FileManager.default.removeItem(at: staged); throw Failure.other(Installer.takenMessage) }
         Installer.writeUpgrade(from: myRelease, to: tag)
@@ -296,7 +331,7 @@ enum Updater {
             try? FileManager.default.removeItem(at: staged)
             throw Failure.keep(why)      // 安装包留着：「重试」不用整个重下
         }
-        try? FileManager.default.removeItem(at: dmg)
+        started()
         // 脚本在等我们退出：停记忆进程，退出（applicationWillTerminate 停主控进程和引擎）。新版起来显示升级卡片
         Memory.stopAll(hubApp: Bundle.main.bundleURL)
         DispatchQueue.main.async { NSApp.terminate(nil) }
@@ -388,6 +423,52 @@ enum Updater {
     static func close() {
         MainWindow.dismiss(hostID)
         window?.close()
+    }
+
+    /// 安装盘上有新版（MountedUpgrade）：打开检查更新那一页，直接是「有新版本」，点「升级」从盘上那份换。
+    /// - 上一次升级还在跑就不接（那一次碰着同一份 staged 和升级标记）；
+    /// - 页开着、已经查到线上更新（不比盘上旧）的一版，不拿盘上的换掉它；
+    /// - 页开着、正在查：作废那一次查询，它的结果回来不再盖掉这一页；
+    /// - 这一版要的 macOS 比这台新：和下载那条路一样，只说明，不给升级。
+    static func offer(local c: MountedUpgrade.Candidate) {
+        if current?.upgrading == true { return }
+        let f = Found(tag: c.tag, page: "", manifest: ["built_at": c.builtAt], localApp: c.app)
+        let blocked: String? = c.minMacOS.flatMap { Manifests.macOSSatisfies($0) ? nil : Failure.needsMacOS(tag: c.tag, macOS: $0).localizedDescription + "。" }
+        let apply = { (m: UpdateModel) in
+            m.cancelCheck()
+            if let blocked { m.found = nil; m.phase = .info(blocked) } else { m.found = f; m.phase = .found }
+        }
+        if let m = current, isOpen {
+            if let online = m.found, online.localApp == nil, online.builtAt >= c.builtAt { return }
+            apply(m)
+            if MainWindow.showing(hostID) { MainWindow.show() } else if let w = window { Uninstall.bringFront(w) }
+            return
+        }
+        let m = UpdateModel(found: nil, autoCheck: false)
+        apply(m)
+        switch MainWindow.present(hostID, title: "检查更新", style: .page, closed: { m.answerUpgrade(false) }, { UpdateView(m: m) }) {
+        case .busy: return          // 别的页正忙着（正在卸载、删数据）：不打断，菜单里照常能检查更新
+        case .shown: current = m; return
+        case .noWindow: break
+        }
+        current = m
+        let w = NSWindow(contentViewController: NSHostingController(rootView: UpdateView(m: m)))
+        w.title = "检查更新"
+        w.styleMask = [.titled, .closable]
+        w.setContentSize(NSSize(width: 560, height: 460))
+        w.center()
+        w.isReleasedWhenClosed = false
+        window = w
+        AppWindows.track(w)
+        Uninstall.bringFront(w)
+    }
+
+    /// 卷推出了：页上的「安装盘里有新版本」要是从这个卷来的，收回（关掉这一页）。已经点了「升级」、正在走的不管：
+    /// 拷贝会失败，或者拷好的那份已经核过
+    static func withdraw(volume: URL) {
+        guard let m = current, !m.upgrading, let app = m.found?.localApp, Procs.inside(app.path, volume) else { return }
+        m.found = nil
+        close()
     }
 
     /// 每次打开都现查（11-04：原来菜单「有新版本」把自动检查当时找到的那一版直接传进来，之后又发的新版看不到，得连升两次）
@@ -503,10 +584,21 @@ final class UpdateModel: ObservableObject {
         case .none: phase = .info("这是开发版螺壳，没有发布渠道，不查更新。"); return
         default: break
         }
+        runCheck(Updater.check)
+    }
+
+    /// 第几次查询：offer、再查一次都会换号，旧的那次回来时号不对就扔掉，不盖掉页上已经换成的内容。只在主线程上读写
+    private var checkGen = 0
+    func cancelCheck() { checkGen += 1 }
+
+    func runCheck(_ fetch: @escaping () throws -> Updater.Found?) {
+        checkGen += 1
+        let gen = checkGen
         phase = .checking
         DispatchQueue.global().async {
-            let r = Result { try Updater.check() }
+            let r = Result { try fetch() }
             DispatchQueue.main.async {
+                guard gen == self.checkGen else { return }
                 switch r {
                 case .success(let f?): self.found = f; self.phase = .found
                 case .success(nil): self.phase = .latest
@@ -563,6 +655,15 @@ final class UpdateModel: ObservableObject {
             defer { DispatchQueue.main.async { self.upgrading = false } }       // 排在失败时改 phase 的那一下后面
             var step = 0
             do {
+                if let app = f.localApp {       // 安装盘上的那一份：不用下载，从核对开始
+                    step = 1
+                    DispatchQueue.main.async { self.phase = .working(step: 1) }
+                    try Updater.install(localApp: app, to: f.tag, verified: {
+                        step = 2
+                        DispatchQueue.main.async { self.phase = .working(step: 2) }
+                    }, confirm: { self.waitForClick() })
+                    return
+                }
                 let dmg = try Updater.download(f) { d, t in DispatchQueue.main.async { self.done = d; self.total = t } }
                 step = 1
                 DispatchQueue.main.async { self.phase = .working(step: 1) }
@@ -599,7 +700,7 @@ struct UpdateView: View {
         case .checking: return "正在查有没有更新"
         case .info: return inPage ? "" : "检查更新"
         case .latest: return m.appsWithUpdates.isEmpty ? "已经是最新的" : "螺壳已经是最新的"
-        case .found: return "有新版本：\(m.found?.tag ?? "")"
+        case .found: return m.found?.localApp != nil ? "安装盘里有新版本：\(m.found?.tag ?? "")" : "有新版本：\(m.found?.tag ?? "")"
         case .ready: return "\(m.found?.tag ?? "新版")已经下载好了"
         case .working(let s): return s == 0 ? "正在下载 \(m.found?.tag ?? "")" : (s == 1 ? "正在核对安装包" : "正在升级到 \(m.found?.tag ?? "")")
         case .offline: return "连不上更新服务器"
@@ -615,7 +716,7 @@ struct UpdateView: View {
         case .info: return ""
         case .latest: return ""
         case .found:
-            return m.found?.hubSize.map { "约 \(Diagnostics.humanSize($0))" } ?? ""
+            return m.found?.localApp != nil ? "" : m.found?.hubSize.map { "约 \(Diagnostics.humanSize($0))" } ?? ""
         case .working, .ready: return ""
         case .offline: return ""
         case .checkFailed: return ""
@@ -626,13 +727,20 @@ struct UpdateView: View {
 
     // MARK: 正文
 
+    /// 安装盘上有新版时，「有新版本」那一页上说的
+    static let localNote = "这一版在你刚打开的安装盘里。点「升级」就行，不用拖进「应用程序」，也不用先退出：螺壳开着时访达不让替换它（会说「正在使用」）。螺壳会先退出，换好新版后自己重新打开。"
+
     @ViewBuilder private var content: some View {
         switch m.phase {
         case .info(let text):
             Text(text).font(.system(size: 14)).foregroundStyle(Color.lkMuted).fixedSize(horizontal: false, vertical: true)
             appsNote.padding(.top, 12)
         case .found:
-            notes
+            if m.found?.localApp != nil {
+                LKNote(icon: "hard-drive", text: Self.localNote)
+            } else {
+                notes
+            }
             LKNote(icon: "shield-check", text: "螺壳里带的应用跟着一起升级，数据都保留。输入法在「应用」里单独升级。")
                 .padding(.top, 12)
         case .ready:

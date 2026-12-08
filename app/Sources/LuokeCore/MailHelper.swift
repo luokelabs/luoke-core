@@ -43,13 +43,25 @@ enum MailHelper: BundledApp {
         return manifest != nil && enabled
     }
 
-    private static let process: HelperProcess = {
+    /// 每次起进程时现算：界面语言换了，重起的那一个拿到的是新的
+    private static func environment() -> [String: String] {
         var env = ["PATH": "/usr/bin:/bin", "HOME": NSHomeDirectory(), "PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1",
                    "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1", "LUOKE_HUB_SOCKET": AppInfo.socketPath]
         if let lh = ProcessInfo.processInfo.environment["LUOKE_HOME"] { env["LUOKE_HOME"] = lh }      // 和主控、空闲任务同一份记忆
         if !installedCopy { env["LUOKE_MAIL_HOME"] = NSHomeDirectory() + "/Library/Application Support/luoke-mail" }
+        UILanguage.add(to: &env)            // 摘要、理由这些给人看的字用哪种语言
+        return env
+    }
+
+    /// 界面语言换了：常驻的邮件助手是起的时候拿的环境，换一个进程。在窗口里点的，不在主线程上等旧的退出
+    static func languageChanged() {
+        _ = process.environmentChanged()
+        process.replace()
+    }
+
+    private static let process: HelperProcess = {
         let p = HelperProcess(program: URL(fileURLWithPath: AppInfo.python), arguments: ["-B", "-m", "luoke_mail", "--resident", "--parent-pid", String(getpid())],
-                              environment: env, logFile: AppInfo.envDir.appendingPathComponent("logs/mail.log"))
+                              environment: environment(), logFile: AppInfo.envDir.appendingPathComponent("logs/mail.log"))
         p.marker = "luoke_mail"                  // 自带的 Python 主控和 agent 核心也在用
         p.options.graceSeconds = 8
         p.wanted = wanted

@@ -28,6 +28,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import base64
 import glob
 import hashlib
@@ -770,6 +771,8 @@ def reusable(old: dict, spec: dict, src: dict, pins: dict, recipe, ignore_hub: b
         return False
     if old.get("engine_actual") != recipe.engine.get("version"):
         return False
+    if release.bundled_engine_version(recipe) and old.get("engine_commit") != recipe.engine.get("commit"):
+        return False        # 螺壳引擎：同一个版本号换了提交也是换了引擎
     if old.get("eval_spec_sha256") != release.sha256_text(json.dumps(spec, sort_keys=True, ensure_ascii=False)):
         return False
     es = (old.get("evalset") or {})
@@ -800,14 +803,17 @@ FULL_EVAL_DAYS = 7          # 每周至少全评一次（金丝雀的保底之�
 
 
 def plan_eval(tag: str, pins: dict, src: dict, prev: str, template: str, tiers: list, evals: dict, only: list = None,
-              prev_led: Optional[dict] = None, canary_ok: bool = False) -> tuple:
+              prev_led: Optional[dict] = None, canary_ok: bool = False, engine_sha256: str = "") -> tuple:
     """返回 (要跑的 {档: [任务]}, 沿用的 [(档, 记录)], 挪到发布后的 [(档, 任务)], 金丝雀 {档: {"task", "old", "rest": [(任务, 记录)]}})。
     金丝雀（canary_ok，ADR 0008 修订）：一格只差"主控代码变了"、别的条件都满足时不直接重评，每档挑一条先评，
     原始答复和上一版逐字节一样，这一档其余这样的格子沿用（评测那一步做比对）；不一样就照旧全评。
     挪到发布后（10-23，规则不变）：上一版关着、这一版也开不了的格子——上一版发布后没补满 3 遍——这一版评了也照"关"发，
     不占发布前的时间，发布后和复测一起评、补满 3 遍，下一版据此打开。上一版补满了的留在发布前评（这一版评过就开）。hold 着的格子不评（11-20：评了也开不了，beta2-rc3 的 hello 在 16 GB 档白占 1 小时；台账照「这一版没评、hold 着」记关着；要开时删掉 hold，照规矩连过 3 遍）。用专用模型（不是本档底座）的任务只在最高档评一次（质量和档无关，beta0 也只评 128），
     评测表写了 per_tier 的除外（嵌入：起不起得来是按档的）。配件还没进流水线（没钉住、没有冻结的源码）的任务不评，台账沿用上一版（新任务就是关着）。
-    续跑（10-19：出版步骤要能续跑）：这一版自己上一次没跑完时已经有的证据，满足沿用条件就留着不重跑，不算"沿用"。"""
+    续跑（10-19：出版步骤要能续跑）：这一版自己上一次没跑完时已经有的证据，满足沿用条件就留着不重跑，不算"沿用"。
+    engine_sha256：螺壳引擎的配方这一版要打进主控的那份程序的 sha256（编好的 built.json 记的，main 在计划之前编好或读出）。
+    这一版自己评的证据（不是 reused_from 沿用、拷来的）记的 engine_sha256 和它不一样——编好的目录被清掉、续跑时重编了——
+    这一格不留，直接重评（不挪到发布后、不当金丝雀），build 阶段才核得上。没记这个字段的旧证据、沿用来的证据照旧。"""
     recipe = Recipe.load(template)
     prev_ev = release.load_evidence(os.path.join(ROOT, "releases", prev)) if prev else {}
     own_ev = release.load_evidence(os.path.join(ROOT, "releases", tag))
@@ -822,6 +828,7 @@ def plan_eval(tag: str, pins: dict, src: dict, prev: str, template: str, tiers: 
     deferred = []
     hub_only: dict = {}
     held: list = []
+    rebuilt: list = []
     for tier in tiers:
         plan = release.plan_combos(recipe, [tier], tasks)
         for (task, key), c in plan.items():
@@ -832,6 +839,10 @@ def plan_eval(tag: str, pins: dict, src: dict, prev: str, template: str, tiers: 
                 held.append(f"{task} {tier} GB")
                 continue          # hold 着：评了也开不了，不评（台账照「这一版没评、hold 着」关着）
             mine = own_ev.get((task, key, tier))
+            if mine and not mine.get("reused_from") and stale_engine(mine, engine_sha256):
+                rebuilt.append(f"{task} {tier} GB")
+                to_run.setdefault(tier, []).append(task)
+                continue          # 评的是重编之前的那份引擎：重评
             if mine and not mine.get("reused_from") and reusable(mine, spec, src, pins, recipe):
                 continue          # 上一次已经评好了
             if mine and mine.get("canary") and mine.get("reused_from") == prev and canary_still_holds(own_ev, mine["canary"], tier, evals, src, pins, recipe) \
@@ -848,6 +859,8 @@ def plan_eval(tag: str, pins: dict, src: dict, prev: str, template: str, tiers: 
                 to_run.setdefault(tier, []).append(task)
     if held:
         log("hold 着、这一版不评：" + "、".join(held))
+    if rebuilt:
+        log(f"螺壳引擎重编过（现在是 sha256 {engine_sha256[:12]}…），这一版先前用旧的那份评的格子重评：" + "、".join(rebuilt))
     canary: dict = {}
     for tier, cells in hub_only.items():
         def is_on(task):
@@ -872,6 +885,11 @@ def plan_eval(tag: str, pins: dict, src: dict, prev: str, template: str, tiers: 
     for tier in to_run:
         to_run[tier] = canary_first(to_run[tier], (canary.get(tier) or {}).get("task"))
     return to_run, reused, deferred, canary
+
+
+def stale_engine(d: dict, engine_sha256: str) -> bool:
+    """这条证据记的评测程序 sha256 和这一版要打进主控的那份不一样。两边有一边没有（oMLX 的配方、没记这个字段的旧证据）不算。"""
+    return bool(engine_sha256 and d.get("engine_sha256") and d["engine_sha256"] != engine_sha256)
 
 
 def canary_still_holds(own_ev: dict, task: str, tier: str, evals: dict, src: dict, pins: dict, recipe) -> bool:
@@ -977,13 +995,33 @@ def rc_evals_done(rec: str) -> bool:
     return any(isinstance(p, dict) and p.get("name") == "diff" for p in phases)
 
 
-def reuse_candidate(tag: str, root: str = "") -> str:
-    """--reuse-rc：beta 沿用它最近一个候选版（betaN-rcM）真评过的证据。只认 releases/ 里有证据、pins.json 记着全评的
-    （候选版本来不许 --no-eval，这里再核一遍）；评测跑完了的（rc_evals_done）优先，都没跑完才挑号最大的：评测中途停下的候选版证据不全，
-    挑它会多评。没有就停：开了这个开关又找不到候选版，不悄悄退回全评，让人知道。
+def full_eval_candidate(tag: str, name: Optional[str], root: str = "") -> bool:
+    """name 是 tag 自己的候选版（betaN-rcM），releases/ 里有证据、pins.json 记着全评"""
+    m = re.fullmatch(re.escape(tag) + r"-rc(\d+)", name or "")
+    rec = os.path.join(root or ROOT, "releases", name or "")
+    if not m or not os.path.isdir(os.path.join(rec, "evidence")):
+        return False
+    try:
+        with open(os.path.join(rec, "pins.json"), encoding="utf-8") as f:
+            return json.load(f).get("eval_mode") == "full"
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def reuse_candidate(tag: str, root: str = "", baseline: Optional[str] = None) -> str:
+    """--reuse-rc：beta 沿用它的候选版（betaN-rcM）真评过的证据。
+    挑哪个候选版只有一种依据（11-26 补审）：出版流水线定的差异基线（--prev，出版历史里这个 beta 最近一个出好了的候选版），
+    证据和开关、差异照同一个候选版。基线是这个 beta 的候选版、全评过，就用它。
+    基线用不了（不是这个 beta 的候选版、没证据、不是全评）才照 releases/ 挑：只认有证据、pins.json 记着全评的
+    （候选版本来不许 --no-eval，这里再核一遍）；评测跑完了的（rc_evals_done）优先，都没跑完才挑号最大的。这时证据和基线不是同一个，
+    由 candidate_mismatch 写进日志和发布说明，不悄悄换。一个都没有就停：开了这个开关又找不到候选版，不悄悄退回全评，让人知道。
     哪些格子能沿用照内部版的同一套条件逐格核（reusable）：配件、主控代码、实际跑的引擎、评测表、题集都没变才沿用，其余照旧重评。"""
     if not re.fullmatch(r"beta\d+(\.\d+)?", tag):
         die(f"{tag}：--reuse-rc 只给 beta（betaN[.M]）")
+    if full_eval_candidate(tag, baseline, root):
+        n_ev = len(glob.glob(os.path.join(root or ROOT, "releases", baseline, "evidence", "*.json")))
+        log(f"--reuse-rc：用差异基线 {baseline}（{n_ev} 条证据）")
+        return baseline
     base = os.path.join(root or ROOT, "releases")
     found = []
     for n in os.listdir(base) if os.path.isdir(base) else []:
@@ -1001,11 +1039,20 @@ def reuse_candidate(tag: str, root: str = "") -> str:
         die(f"--reuse-rc：releases/ 里没有 {tag} 全评过的候选版（{tag}-rcM），没有证据可沿用")
     done, _, name = max(found)
     n_ev = len(glob.glob(os.path.join(base, name, "evidence", "*.json")))
-    log(f"--reuse-rc：挑 {name}（{'评测跑完了' if done else '评测没跑完，没有跑完了的候选版'}，{n_ev} 条证据）")
+    log(f"--reuse-rc：差异基线 {baseline or '没有'} 用不了，照 releases/ 挑 {name}（{'评测跑完了' if done else '评测没跑完，没有跑完了的候选版'}，{n_ev} 条证据）")
     return name
 
 
-def beta_eval_source(tag: str, recorded: Optional[str], reuse_rc: bool, accept: bool, root: str = "") -> Optional[str]:
+def candidate_mismatch(eval_from: Optional[str], baseline: Optional[str]) -> str:
+    """beta 的评测证据沿用的候选版和差异、开关对照的基线不是同一个：返回写进日志和发布说明的一句话；一致或没沿用就空"""
+    if not eval_from or eval_from == baseline:
+        return ""
+    return (f"评测证据沿用候选版 {eval_from}，开关和差异对照的却是 {baseline or '（没有基线）'}，"
+            f"两者不是同一版：开关照 {baseline or '默认'} 定，沿用的分数来自 {eval_from}。")
+
+
+def beta_eval_source(tag: str, recorded: Optional[str], reuse_rc: bool, accept: bool, root: str = "",
+                     baseline: Optional[str] = None) -> Optional[str]:
     """beta 这一次的评测证据沿用哪个候选版（None：全评）。带 --reuse-rc：用这一版上次记下的（续跑），没记过就挑一个；
     只带 --accept（差异停下后放行）：上次记下了就接着沿用，不然续跑会把沿用的格子重评一遍；
     别的情况（不带开关重发）：不沿用、全评，上次记下的作废，这是负责人关掉沿用的办法。"""
@@ -1018,7 +1065,7 @@ def beta_eval_source(tag: str, recorded: Optional[str], reuse_rc: bool, accept: 
         log(f"上次记下沿用的候选版 {recorded} 不在了，重新挑")
         recorded = None
     if reuse_rc:
-        return recorded or reuse_candidate(tag, root)
+        return recorded or reuse_candidate(tag, root, baseline)
     if accept and recorded:
         return recorded
     return None
@@ -1112,11 +1159,13 @@ def copy_reused(tag: str, prev: str, reused: list, canary: Optional[str] = None)
         log(f"沿用 {prev} 的证据：{d['task']} {tier} GB 档（{d['accessory']} {d.get('accessory_version')} {str(d.get('accessory_commit'))[:7]}）")
 
 
-def eval_args(tag: str, tier: str, tasks: list, template: str, model_source: str, corpus: str, repos: dict) -> list:
+def eval_args(tag: str, tier: str, tasks: list, template: str, model_source: str, corpus: str, repos: dict, engine_bin: str = "") -> list:
     args = ["tools/release.py", "--release", tag, "--stage", "eval", "--tiers", tier, "--tasks", ",".join(tasks), "--template", template,
             "--model-source", model_source, "--ime-corpus", corpus]
     for repo, path in repos.items():
         args += ["--repo", f"{repo}={path}"]
+    if engine_bin:
+        args += ["--engine-bin", engine_bin]       # 螺壳引擎的配方：这一版编好的那份（eval_engine_bin）
     return args
 
 
@@ -1130,7 +1179,7 @@ def eval_local(tag: str, tier: str, tasks: list, template: str, src: dict) -> No
         template = os.path.join(ROOT, "recipes", "internal-local.json")
         with open(template, "w", encoding="utf-8") as f:
             json.dump(r, f, ensure_ascii=False, indent=1)
-    r = subprocess.run([PY, "-B"] + eval_args(tag, tier, tasks, template, MODEL_SOURCE, IME_CORPUS, src), cwd=ROOT,
+    r = subprocess.run([PY, "-B"] + eval_args(tag, tier, tasks, template, MODEL_SOURCE, IME_CORPUS, src, eval_engine_bin()), cwd=ROOT,
                        env=dict(os.environ, LC_ALL="en_US.UTF-8"), capture_output=True, text=True, encoding="utf-8", errors="replace")
     log(f"[本机 {tier}] " + (r.stdout or "")[-4000:])
     if r.returncode != 0:
@@ -1175,6 +1224,11 @@ def eval_remote(tag: str, tier: str, tasks: list, src: dict, template_path: str,
     for repo, local in src.items():
         for remote in [remote_repo(m, repo)] + m["extra_sync"].get(repo, []):     # 专用目录 luoke-coexist/internal/：不写进有人在用的开发检出（审查 2026-10-17）
             rsync(local, f"{host}:{remote}", ["/.git", "__pycache__", "/build.noindex", "/build", "/vendor", "/.build"])
+    engine_bin = eval_engine_bin()
+    if engine_bin:
+        # 螺壳引擎的配方：本机编好的那份连同 built.json 拷过去（评测机上不编、不装引擎），评的和打进主控的是同一份
+        built = os.path.dirname(os.path.dirname(engine_bin))
+        rsync(built, f"{host}:{remote_repo(m, EVAL_ENGINE_DIR)}")
     with open(template_path, encoding="utf-8") as f:
         r = json.load(f)
     r["engine"]["app"] = engine_app_for(template_path, m["engine_app"])
@@ -1189,7 +1243,8 @@ def eval_remote(tag: str, tier: str, tasks: list, src: dict, template_path: str,
         run(["scp", "-q", IME_CORPUS, f"{host}:{m['corpus']}"], quiet=True)   # 语料是私密的：只在这台要评输入法时才拷，跑完就删（审查 2026-10-17）
     home = run(["ssh", host, "echo $HOME"], quiet=True).stdout.strip()
     repos = {repo: f"{home}/{remote_repo(m, repo)}" for repo in src}
-    args = eval_args(tag, tier, tasks, f"recipes/internal-{host}.json", f"{home}/{m['models']}", f"{home}/{m['corpus']}", repos)
+    args = eval_args(tag, tier, tasks, f"recipes/internal-{host}.json", f"{home}/{m['models']}", f"{home}/{m['corpus']}", repos,
+                     f"{home}/{remote_repo(m, EVAL_ENGINE_DIR)}/{os.path.relpath(engine_bin, built)}" if engine_bin else "")
     remote_log = f"{home}/{os.path.dirname(m['core'])}/internal-{tag}-{tier}.log"      # 绝对路径：下面先 cd 进主控目录，相对路径就不对了（10-16 试跑栽过）
     stop_remote_eval(host)
     # 评测进程的 pid 记在 REMOTE_PIDFILE：本机这边被打断时 ssh 断了，远端的评测照跑（sshd 不替没有终端的命令发 SIGHUP），
@@ -1505,12 +1560,51 @@ def release_recipe(tag: str) -> Optional[Recipe]:
         return None
 
 
-def check_engine_eval(tag: str, template: str, no_eval: bool) -> None:
-    """配方的引擎是螺壳引擎时评测还跑不了（eval 阶段要 oMLX 的 .app）：只出不评测的内部版（--no-eval）；beta、候选版、正式版不出。"""
-    version = release.bundled_engine_version(template_recipe(template))
-    if version and not no_eval:
-        die(f"配方的引擎是螺壳引擎 {version}：评测还不支持它，"
-            + ("内部版要带 --no-eval（发布说明里写明引擎没评测）" if no_eval_allowed(tag) else "beta、候选版和正式版不出"))
+def check_engine_eval(template: str, no_eval: bool) -> None:
+    """配方的引擎是螺壳引擎、这一版要评测时，先核评测真跑得起来的条件，跑不起来就在开工前停（不等冻结、打配件几十分钟以后才停）：
+    配方钉了完整的引擎提交（评测和打包都按它现编），这一版的主控认 serve --bundled-engine（评测的实验室实例靠它起螺壳引擎）。
+    评测本身按配方起螺壳引擎（eval_engine_bin、release.py 的 --engine-bin），内部版、beta、候选版、正式版都照常评。
+    --no-eval 的内部版照旧能出（发布说明写明引擎没评测）。oMLX 的配方不查。"""
+    recipe = template_recipe(template)
+    version = release.bundled_engine_version(recipe)
+    if not version or no_eval:
+        return
+    release.bundled_engine_commit(recipe)       # 没钉、钉的不是完整的提交号：停
+    if not serve_takes(os.path.join(ROOT, "luoke_core", "__main__.py"), "--bundled-engine-version"):
+        die(f"配方的引擎是螺壳引擎 {version}，这一版的主控不认 serve --bundled-engine：评测的实验室实例起不了它")
+
+
+def serve_takes(main_py: str, flag: str) -> bool:
+    """主控的 __main__.py 里有没有 add_argument("<flag>", …)：按语法树找真正的参数定义（注释、帮助文字里提到不算），不跑主控。"""
+    try:
+        with open(main_py, encoding="utf-8") as f:
+            tree = ast.parse(f.read(), main_py)
+    except (OSError, SyntaxError, ValueError):
+        return False
+    return any(isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "add_argument"
+               and any(isinstance(x, ast.Constant) and x.value == flag for x in n.args) for n in ast.walk(tree))
+
+
+# 配方的引擎是螺壳引擎时评测用哪一份（main 里定）：{"template", "out"}，"bin" 是第一次要用时编好的 luoke-engine。oMLX 的配方是空的
+EVAL_ENGINE: dict = {}
+EVAL_ENGINE_LOCK = threading.Lock()
+EVAL_ENGINE_DIR = "luoke-engine-build"      # 别的档的评测机上放它的目录（和配件的冻结副本放在一起）
+
+
+def eval_engine_bin() -> str:
+    """配方的引擎是螺壳引擎时评测用的 luoke-engine：这一版按配方钉的提交冻结、现编的那份（release.prepare_bundled_engine，放在
+    build.noindex/release/<发布号>/engine.noindex，旁边 built.json 记着版本、提交和哈希）；build 阶段打进主控的就是这一份。
+    几档同时开评、发布后的复测都用它，只编一次。oMLX 的配方答空串。"""
+    if not EVAL_ENGINE:
+        return ""
+    with EVAL_ENGINE_LOCK:
+        if not EVAL_ENGINE.get("bin"):
+            recipe = template_recipe(EVAL_ENGINE["template"])
+            version, commit = release.bundled_engine_version(recipe), release.bundled_engine_commit(recipe)
+            built = release.prepare_bundled_engine(freeze_engine(EVAL_ENGINE["template"]), version, commit, EVAL_ENGINE["out"])
+            EVAL_ENGINE["bin"] = os.path.join(built, "luoke-engine")
+            log(f"评测用螺壳引擎 {version} @ {commit[:7]}：{EVAL_ENGINE['bin']}")
+        return EVAL_ENGINE["bin"]
 
 
 def unevaluated_engine(template: str, src_tag: str) -> str:
@@ -1881,7 +1975,7 @@ def main() -> None:
         die(f"{a.tag}：--no-eval 只给内部版（internal-MMDD[-N]），beta 和候选版一律全评")
     if a.reuse_rc and not re.fullmatch(r"beta\d+(\.\d+)?", a.tag):
         die(f"{a.tag}：--reuse-rc 只给 beta（betaN[.M]）")
-    check_engine_eval(a.tag, a.template, a.no_eval)
+    check_engine_eval(a.template, a.no_eval)
     log(f"=== 内部版 {a.tag}：步骤 {','.join(steps)}，档 {','.join(tiers)}" + ("，不评测（--no-eval）" if a.no_eval else ""))
     IN_VM = vm_build.enabled(a.tag)
     # 整段 hold：配件三台和主控一台之间不留空档，不然出版机的 VM 管家会在空档里起 CI VM，下一台得等一个 CI job 跑完。
@@ -1937,11 +2031,15 @@ def main() -> None:
     # 只沿用评测证据，配件 .app、引擎包照旧现打。记进 pins.json：--accept 续跑不带这个开关也接着沿用；不带开关重发就作废、全评（beta_eval_source）
     eval_from = reuse_from
     if re.fullmatch(r"beta\d+(\.\d+)?", a.tag):
-        eval_from = beta_eval_source(a.tag, own_state.get("reuse_rc"), a.reuse_rc, a.accept)
+        eval_from = beta_eval_source(a.tag, own_state.get("reuse_rc"), a.reuse_rc, a.accept, baseline=prev)
         if eval_from:
             state["reuse_rc"] = eval_from
             save_state()
             log(f"--reuse-rc：评测证据沿用候选版 {eval_from}（逐格核过没变的才沿用，其余照旧评；配件和引擎照旧现打）")
+            mismatch = candidate_mismatch(eval_from, prev)
+            if mismatch:
+                log("注意：" + mismatch)
+                deviation_note += mismatch      # 发布说明的「注意」里照实写，不悄悄选一个
         elif state.pop("reuse_rc", None):
             save_state()
             n = drop_reused(a.tag, own_state["reuse_rc"])
@@ -1975,9 +2073,18 @@ def main() -> None:
         to_run, reused, deferred, canary = {}, [], [], {}
         canary_why = f"--no-eval，沿用 {reuse_from}"
     else:
+        engine_sha = ""
+        if release.bundled_engine_version(template_recipe(a.template)):
+            # 螺壳引擎的配方：评测（连同发布以后补的几遍）用这一版按钉的提交现编的那份，build 阶段打进主控的也是它。
+            # 计划之前先编好（这一版已经编好的就沿用），拿它的 sha256 去核这一版先前评的证据：续跑前编好的目录被清掉、重编了，
+            # 用旧的那份评的格子重评，不等 build 阶段对不上才停
+            EVAL_ENGINE.update(template=a.template, out=os.path.join(ROOT, "build.noindex", "release", a.tag))
+            if "eval" in steps or "build" in steps:
+                engine_sha = release.built_engine_sha256(eval_engine_bin())
         to_run, reused, deferred, canary = plan_eval(a.tag, pins, src, eval_from, a.template, tiers, evals,
                                                      a.only_tasks.split(",") if a.only_tasks else None,
-                                                     prev_led=support.previous(prev, ROOT), canary_ok=canary_ok)
+                                                     prev_led=support.previous(prev, ROOT), canary_ok=canary_ok,
+                                                     engine_sha256=engine_sha)
     state["eval_mode"] = "none" if a.no_eval else "canary" if canary else "full"
     if not canary_ok:
         log(f"这一版全评（{canary_why}）")

@@ -15,6 +15,7 @@ context 原样当 Qwen3-ASR 的系统提示（它靠这段文字偏向专名）�
 import argparse
 import base64
 import json
+import os
 import sys
 import threading
 import time
@@ -22,8 +23,29 @@ import time
 import mlx.core as mx
 import numpy as np
 
+try:
+    from luoke_core.worker import loadguard
+except ImportError:      # 工作进程跑在引擎包的 Python 里，luoke_core 不在它的路径上：按文件名读旁边的 loadguard.py（同 score_worker 读 textops）
+    import importlib.util as _ilu
+    _spec = _ilu.spec_from_file_location("luoke_loadguard", os.path.join(os.path.dirname(os.path.abspath(__file__)), "loadguard.py"))
+    loadguard = _ilu.module_from_spec(_spec)
+    _spec.loader.exec_module(loadguard)
+
 SAMPLE_RATE = 16000
+MODEL_TYPE = "qwen3_asr"     # 只加载这一种：mlx-audio 按 model_type 选加载类，别的类型（qwen2_audio 等）有写死 trust_remote_code=True 的
 DEFAULT_MAX_TOKENS = 512
+
+
+def check_model_dir(model_dir: str) -> None:
+    """加载前核目录：没有 model_file、model_type 是 qwen3_asr（也按 mlx-audio 自己的解析核）、不是 Phonon 打包格式
+    （mlx-audio 见到它就不管 model_type，改用 phonon 加载并解包）。"""
+    try:
+        from mlx_audio.registry import model_type_from_config
+    except ImportError:
+        model_type_from_config = None
+    config = loadguard.check_model_dir(model_dir, MODEL_TYPE, resolve=model_type_from_config)
+    if "config_schema" in config or os.path.exists(os.path.join(model_dir, "packed_manifest.json")):
+        raise loadguard.RemoteCodeRefused("Phonon 打包格式：这个工作进程只加载 qwen3_asr")
 
 
 def mem_mb() -> dict:
@@ -59,8 +81,11 @@ def main():
     a = ap.parse_args()
     mx.set_cache_limit(max(64, a.cache_mb) * 2**20)
     try:
+        check_model_dir(a.model_dir)
         from mlx_audio.stt.utils import load
-        model = load(a.model_dir)
+        # mlx-audio 的 qwen3_asr 加载分词器时写死 trust_remote_code=True，参数传不进去：加载这一段里一律按 False 调
+        with loadguard.no_remote_code():
+            model = load(a.model_dir)
         transcribe(model, mx.zeros((SAMPLE_RATE,), dtype=mx.float32), "", 8)      # 头一次要编译内核：起来时先付掉
     except Exception as e:  # noqa: BLE001
         print(json.dumps({"ready": False, "error": f"{type(e).__name__}: {e}"[:300]}, ensure_ascii=False), flush=True)

@@ -33,6 +33,37 @@ final class AppsSnapshotTests: XCTestCase {
         XCTAssertFalse(e[4].facts.isEmpty)
     }
 
+    /// 装着的那份签名核不过：当没装，行上标「签名不对」，「安装」换掉它；清单里没有它的只能卸载
+    func testBadSignature() {
+        var listed = row("acme-notes", installed: nil, latest: "1.0", size: 12_000_000)
+        listed.rejected = "team"
+        var unlisted = row("acme-old", installed: nil, latest: nil)
+        unlisted.rejected = "changed"
+        let e = AppsSnapshot.entries(rows: [listed, unlisted], phase: .idle, progress: "", fraction: nil, previous: [:])
+        XCTAssertEqual(e[0].state, .installable)
+        XCTAssertEqual(e[0].facts.first, "签名不对")
+        XCTAssertEqual(e[0].actions, [.uninstall])
+        XCTAssertEqual(e[1].state, .unavailable(reason: "签名不对"))
+        XCTAssertEqual(e[1].actions, [.uninstall])
+    }
+
+    func testDuplicate() {
+        // 签名是对的、只是装了两份：不说「签名不对」，不给「重新安装」，只能卸载
+        var listed = row("acme-notes", installed: nil, latest: "1.0", size: 12_000_000)
+        listed.rejected = "duplicate"
+        var unlisted = row("acme-old", type: "input-method", installed: nil, latest: nil)
+        unlisted.rejected = "duplicate"
+        XCTAssertTrue(listed.duplicate)
+        XCTAssertFalse(listed.badSignature)
+        let e = AppsSnapshot.entries(rows: [listed, unlisted], phase: .idle, progress: "", fraction: nil, previous: [:])
+        for x in e {
+            XCTAssertEqual(x.state, .unavailable(reason: "装了两份"))
+            XCTAssertEqual(x.actions, [.uninstall])
+            XCTAssertEqual(x.facts.first, "装了两份")
+            XCTAssertFalse(x.facts.contains("签名不对"))
+        }
+    }
+
     func testWorkingAndNotice() {
         let rows = [row("luoke-ime", type: "input-method", installed: nil, latest: "1.0")]
         let e = AppsSnapshot.entries(rows: rows, phase: .updating("luoke-ime"), progress: "下载中", fraction: 0.5, previous: [:])

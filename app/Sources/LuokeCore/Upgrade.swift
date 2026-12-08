@@ -210,11 +210,11 @@ final class UpgradeFlow: ObservableObject {
 
     func retry() {
         guard let f = failure else { return }
-        failure = nil
         switch f.retry {
-        case .downloads: model.retryFailed()
-        case .smoke: line = "正在重新试跑…"; model.rerunSmoke()
-        case .hub: line = "正在重新启动螺壳…"; HubModel.shared.startHub()
+        case .downloads: failure = nil; model.retryFailed()
+        // 主控接下、换上新状态以后才撤掉失败：不然下一秒还按旧快照里的「没通过」又判失败
+        case .smoke: line = "正在重新试跑…"; model.rerunSmoke { self.failure = nil }
+        case .hub: failure = nil; line = "正在重新启动螺壳…"; HubModel.shared.startHub()
         }
     }
 
@@ -316,15 +316,29 @@ enum UpgradeNotDone {
     static let title = "升级没完成"
     static let hostID = "upgrade-not-done"
 
+    /// 换包脚本里 mv 报 Operation not permitted：macOS 的「App 管理」挡住了替换已装的螺壳
+    static func blockedByAppManagement(_ why: String) -> Bool { why.contains("Operation not permitted") }
+
+    /// 换包脚本写下的原因 → 卡片上的话；askSettings：是「App 管理」挡住的，给按钮直接打开那一页设置
+    static func message(_ why: String) -> (text: String, askSettings: Bool) {
+        if blockedByAppManagement(why) {
+            return ("macOS 的「App 管理」权限挡住了这次替换。到 系统设置 → 隐私与安全性 → App 管理 里打开「\(AppInfo.appName)」，再检查一次更新。原来的螺壳照常能用。", true)
+        }
+        return (why + "。原来的螺壳照常能用。", false)
+    }
+
     /// 画进了主窗口答 true；这一份没带主窗口答 false，调用方照旧弹框。
     /// 螺壳刚起来时就调，这时没有正忙着的卡片（开启螺壳搜索问着系统），不会是 busy
-    static func show(_ text: String) -> Bool {
-        MainWindow.present(hostID, title: title, style: .card) { UpgradeNotDoneView(text: text) } != .noWindow
+    static func show(_ text: String, askSettings: Bool = false) -> Bool {
+        MainWindow.present(hostID, title: title, style: .card) { UpgradeNotDoneView(text: text, askSettings: askSettings) } != .noWindow
     }
 }
 
 struct UpgradeNotDoneView: View {
     let text: String
+    var askSettings = false
+    /// 开过设置了：主按钮换成「检查更新」，开好权限回来接着升
+    @State private var openedSettings = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -332,8 +346,20 @@ struct UpgradeNotDoneView: View {
             HStack {
                 Spacer()
                 // 主窗口只是为这张卡片开的（用户没自己打开螺壳）：跟着关
-                Button("好") { MainWindow.endSetup(UpgradeNotDone.hostID, keepOpen: false) }
-                    .buttonStyle(LKPrimaryButton()).keyboardShortcut(.defaultAction)
+                if askSettings {
+                    Button("以后再说") { MainWindow.endSetup(UpgradeNotDone.hostID, keepOpen: false) }
+                        .buttonStyle(LKSecondaryButton(ghost: true))
+                    if openedSettings {
+                        Button("检查更新") { MainWindow.endSetup(UpgradeNotDone.hostID, keepOpen: true); Updater.show() }
+                            .buttonStyle(LKPrimaryButton()).keyboardShortcut(.defaultAction)
+                    } else {
+                        Button("打开系统设置") { InstallerProgress.openAppManagement(); openedSettings = true }
+                            .buttonStyle(LKPrimaryButton()).keyboardShortcut(.defaultAction)
+                    }
+                } else {
+                    Button("好") { MainWindow.endSetup(UpgradeNotDone.hostID, keepOpen: false) }
+                        .buttonStyle(LKPrimaryButton()).keyboardShortcut(.defaultAction)
+                }
             }
         }
         .lkCardBody()

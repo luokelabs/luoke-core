@@ -31,7 +31,7 @@ def main(argv=None) -> int:
     s.add_argument("--real-data", action="store_true", help="实验室构建也用本机用户的真实数据、装到真实的位置（开发实例）")
     s.add_argument("--accessory-dir", action="append", default=[])
     s.add_argument("--mem-gb", type=float, default=None)
-    s.add_argument("--tier", default=None, help="按这一档的策略和任务参数跑（实验室评测用；内存仍按真机算）")
+    s.add_argument("--tier", default=None, help="按这一档的策略和任务参数跑（实验室评测用；内存仍按真机算，引擎的上限按这一档的标称内存算）")
     s.add_argument("--no-smoke", action="store_true", help="启动时不做冒烟检查（默认做，同一组合通过过就不重做）")
     s.add_argument("--parent-watch", action="store_true", help="父进程（主控 .app）没了就退出，免得引擎成孤儿；终端里起的不要带")
     s.add_argument("--release", default=None, help="发布清单 release.json（没有就不能下载模型）")

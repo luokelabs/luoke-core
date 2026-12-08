@@ -96,6 +96,8 @@ final class HelperProcess {
     private var restartWhenSpawned = false
     private var restarts: [Date] = []
     private var retry: DispatchWorkItem?
+    /// replace 正在换掉的那一个：它退了就起新的
+    private var replacing: HelperChild?
 
     init(program: URL, arguments: [String], environment: @autoclosure @escaping () -> [String: String], logFile: URL) {
         self.program = program
@@ -124,6 +126,21 @@ final class HelperProcess {
         if starting { restartWhenSpawned = spawnRound != round; return }
         stop()
         start()
+    }
+
+    /// 和 restart 一样换一个进程，但不在主线程上等旧的退出：先发 SIGTERM，宽限期过了还在就 SIGKILL（在后台等），
+    /// 退了再起新的。用户在窗口里点出来的（换界面语言）用这个，窗口不卡。没在跑就不用换，下次起的时候取的就是新环境
+    func replace() {
+        if starting { restartWhenSpawned = spawnRound != round; return }
+        guard let p = process, p.isRunning, replacing !== p else { return }
+        replacing = p
+        retry?.cancel()
+        p.terminate()
+        DispatchQueue.global().async { [grace = options.graceSeconds] in
+            let deadline = Date().addingTimeInterval(grace)
+            while p.isRunning && Date() < deadline { usleep(50_000) }
+            if p.isRunning { p.forceKill() }
+        }
     }
 
     private func launch() {
@@ -274,6 +291,11 @@ final class HelperProcess {
         guard process === p else { return }      // 已经 stop 过的上一个
         gone()
         if stopped { return }
+        if replacing === p {                     // replace 请它退的：接着起新的
+            replacing = nil
+            launch()
+            return
+        }
         switch (reason, status) {
         case (.exit, 0):                         // 有人请它退出的（SIGTERM），不是出了事：下次启动螺壳时才起
             NSLog("%@ 自己退出了", program.lastPathComponent)
@@ -306,6 +328,7 @@ final class HelperProcess {
     /// 先 SIGTERM，等它自己收尾，还不退就 SIGKILL。之后不再自动起，等下一次 start
     func stop() {
         stopped = true
+        replacing = nil
         retry?.cancel()
         guard let p = process else { return }
         halt(p)
