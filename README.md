@@ -47,7 +47,7 @@ LUOKE_ENGINE_PKG=<引擎包> sh app/build_app.sh app/build.noindex --install   #
 
 ```bash
 python3 -m luoke_core serve --recipe recipes/dev.json --model-dir <模型目录> --env <环境目录> --socket /tmp/luoke-hub.sock \
-    --bundled-engine <luoke-engine 程序> --bundled-engine-version 0.1.5
+    --bundled-engine <luoke-engine 程序> --bundled-engine-version 0.1.7
 python3 tools/hub_smoke.py --socket /tmp/luoke-hub.sock      # 把每个端点走一遍，--dispatch 再测派发
 ```
 
