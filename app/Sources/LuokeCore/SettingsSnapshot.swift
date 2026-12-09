@@ -66,12 +66,12 @@ enum SettingsSnapshot {
             if let e = tierError, e.tier == c.tier {
                 state = .failed(reason: e.text)
             } else if (isPending || isCurrent), let why = failed.first {
-                state = .failed(reason: why.isEmpty ? "下载失败" : "下载失败：" + why)
+                state = .failed(reason: why.isEmpty ? LT("下载失败") : LT("下载失败：\(why)"))
             } else if isPending || (isCurrent && !active.isEmpty) {
                 state = .switching(progress: progress(active.map { downloads[$0] ?? [:] }))
             } else if isCurrent {
                 let missing = models.filter { needed.contains($0) }
-                state = missing.isEmpty ? .inUse : .failed(reason: "缺少 " + missing.map { ModelName.display(dirName(recipe, $0)) }.joined(separator: "、"))
+                state = missing.isEmpty ? .inUse : .failed(reason: LT("缺少 \(missing.map { ModelName.display(dirName(recipe, $0)) }.joined(separator: LT("、")))"))
             } else {
                 state = .available(needGB: models.filter { !installed($0) }.reduce(0) { $0 + sizeGB($1) })
             }
@@ -144,6 +144,6 @@ enum SettingsSnapshot {
 
     /// 「关于螺壳」那一行的版本：本机版说清没上传
     static func versionText(_ release: String) -> String {
-        release.hasPrefix("local-") ? "\(release)（本机版，没上传）" : release
+        release.hasPrefix("local-") ? LT("\(release)（本机版，没上传）") : release
     }
 }

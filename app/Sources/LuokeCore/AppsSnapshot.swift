@@ -31,9 +31,9 @@ struct AppsNoticeEntry: Equatable {
 
 enum AppsSnapshot {
     /// 装着的那份签名核不过：螺壳当它没装（不拉起、不给任务），行上就这一句，「安装」把它换掉
-    static let badSignature = "签名不对"
+    static var badSignature: String { LT("签名不对") }
     /// 同一个应用装了两份、分不出用哪份：签名是对的，螺壳一份也不用，只给「卸载」
-    static let duplicate = "装了两份"
+    static var duplicate: String { LT("装了两份") }
 
     static func entries(_ m: AppsModel) -> [AppEntry] {
         entries(rows: m.rows, phase: m.phase, progress: m.progress, fraction: m.fraction,
@@ -89,10 +89,10 @@ enum AppsSnapshot {
     /// 没装的：大小、从哪一档起能用、会要什么
     static func facts(_ r: AppsModel.Row) -> [String] {
         var out: [String] = []
-        if r.size > 0 { out.append("约 " + Diagnostics.humanSize(r.size)) }
-        if let t = r.minTier, let gb = Int(t), gb > 16 { out.append("\(gb) GB 内存起能用") }
+        if r.size > 0 { out.append(LT("约 \(Diagnostics.humanSize(r.size))")) }
+        if let t = r.minTier, let gb = Int(t), gb > 16 { out.append(LT("\(gb) GB 内存起能用")) }
         let needs = r.needs.map(\.title)
-        if !needs.isEmpty { out.append("要开：" + needs.joined(separator: "、")) }
+        if !needs.isEmpty { out.append(LT("要开：\(needs.joined(separator: LT("、")))")) }
         return out
     }
 

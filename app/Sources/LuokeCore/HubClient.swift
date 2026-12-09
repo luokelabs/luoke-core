@@ -179,7 +179,15 @@ struct HubStatus {
         if job != nil || interactive { return .working }
         return .idle
     }
-    var stateValue: String { state.rawValue }
+    /// 显示用的字（rawValue 是中文原文，英文界面查表）
+    var stateValue: String {
+        switch state {
+        case .error: return LT("出错了")
+        case .starting: return LT("启动中")
+        case .working: return LT("工作中")
+        case .idle: return LT("空闲")
+        }
+    }
 
     /// 引擎起不来：熔断了，或者没在跑、包已装上、主控报了原因（刚起、正在重启时还没有原因，不算）
     var engineDown: Bool { breaker != nil || (!engineAlive && !engineMissing && engineError != nil) }
@@ -189,8 +197,9 @@ struct HubStatus {
     /// 后台暂停时菜单上多出的一行；在跑就不说
     var backgroundPaused: String? {
         if backgroundState == "running" { return nil }
-        let names: [String: String] = ["battery": "在用电池", "battery_no_large_model": "在用电池，不运行大模型", "low_power": "低电量模式", "thermal": "过热", "memory": "等内存"]
-        let why = backgroundReasons.map { names[$0] ?? $0 }.joined(separator: "、")
-        return why.isEmpty ? "后台已暂停" : "后台已暂停：\(why)"
+        let names: [String: String] = ["battery": LT("在用电池"), "battery_no_large_model": LT("在用电池，不运行大模型"), "low_power": LT("低电量模式"),
+                                       "thermal": LT("过热"), "memory": LT("等内存")]
+        let why = backgroundReasons.map { names[$0] ?? $0 }.joined(separator: LT("、"))
+        return why.isEmpty ? LT("后台已暂停") : LT("后台已暂停：\(why)")
     }
 }

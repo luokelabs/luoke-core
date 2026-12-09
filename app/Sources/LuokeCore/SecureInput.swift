@@ -50,7 +50,7 @@ enum SecureInput {
         return "另一个程序"
     }
 
-    static func hint(holder: String) -> String { "\(holder) 正在使用安全输入，螺壳输入法暂不可用" }
+    static func hint(holder: String) -> String { LT("\(holder) 正在使用安全输入，螺壳输入法暂不可用") }
 }
 
 /// 同一个进程连续占着多久：换了进程或放开了就重新计时

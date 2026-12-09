@@ -16,7 +16,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
 
     func install() {
         let it = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        it.button?.toolTip = "螺壳"
+        it.button?.toolTip = LT("螺壳")
         menu.delegate = self
         menu.autoenablesItems = false
         it.menu = menu
@@ -26,7 +26,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
         // 安全输入被别的程序占着（luoke-ime#18）：菜单里写明，鼠标停在图标上也看得到
         SecureInputWatch.shared.$holder.receive(on: RunLoop.main)
             .sink { [weak self] h in
-                self?.item?.button?.toolTip = h.map { "螺壳\n" + SecureInput.hint(holder: $0) } ?? "螺壳"
+                self?.item?.button?.toolTip = h.map { LT("螺壳") + "\n" + SecureInput.hint(holder: $0) } ?? LT("螺壳")
                 if self?.menuOpen == true { self?.rebuild() }
             }.store(in: &subs)
         SecureInputWatch.shared.start()
@@ -78,7 +78,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
             return true
         }
         img.isTemplate = false
-        img.accessibilityDescription = "螺壳：有急事"
+        img.accessibilityDescription = LT("螺壳：有急事")
         iconCache[name + "+dot"] = img
         return img
     }
@@ -95,9 +95,9 @@ final class MenuBar: NSObject, NSMenuDelegate {
                 img.addRepresentation(rep)
             }
         }
-        guard !img.representations.isEmpty else { return NSImage(systemSymbolName: "circle", accessibilityDescription: "螺壳") }
+        guard !img.representations.isEmpty else { return NSImage(systemSymbolName: "circle", accessibilityDescription: LT("螺壳")) }
         img.isTemplate = true
-        img.accessibilityDescription = "螺壳"
+        img.accessibilityDescription = LT("螺壳")
         iconCache[name] = img
         return img
     }
@@ -113,21 +113,21 @@ final class MenuBar: NSObject, NSMenuDelegate {
         let m = model
         // 出错时写原因，给重启和导出两条路
         if m.unreachable {
-            add(text("出错了"))
-            add(text(m.hubExit.map { "螺壳进程退出了（\($0)）" } ?? m.hubError ?? "连不上螺壳进程"))
+            add(text(LT("出错了")))
+            add(text(m.hubExit.map { LT("螺壳进程退出了（\($0)）") } ?? m.hubError ?? LT("连不上螺壳进程")))
             errorActions()
         } else if let st = m.status {
             if st.state == .error {
-                add(text("出错了"))
+                add(text(LT("出错了")))
                 let why = st.engineProblems     // 熔断那句和真正的原因都写：只写熔断，退出码和日志路径就看不到了
-                if why.isEmpty { add(text("引擎没在运行")) } else { why.forEach { add(text($0)) } }
+                if why.isEmpty { add(text(LT("引擎没在运行"))) } else { why.forEach { add(text($0)) } }
                 errorActions()
             } else {
                 add(text(st.state == .starting ? st.stateValue : "\(st.stateValue) · \(ModelName.display(st.loaded ?? st.base ?? "—"))"))
                 if let p = st.backgroundPaused { add(text(p)) }
             }
         } else {
-            add(text("启动中"))
+            add(text(LT("启动中")))
         }
         if let h = SecureInputWatch.shared.holder { add(text(SecureInput.hint(holder: h))) }
         menu.addItem(.separator())
@@ -137,23 +137,23 @@ final class MenuBar: NSObject, NSMenuDelegate {
             agentItems.forEach(add)
             menu.addItem(.separator())
         }
-        if Memory.bundled { add(action("记忆") { Memory.open() }) }
+        if Memory.bundled { add(action(LT("记忆")) { Memory.open() }) }
         for b in BundledApps.all where b.opens {       // 收进来的应用没有自己的图标，从这里打开
             if let m = b.manifest, b.enabled { add(action(m.name) { b.open() }) }
         }
         if AppsWindow.updatable().isEmpty {
-            add(action("应用") { AppsWindow.show() })
+            add(action(LT("应用")) { AppsWindow.show() })
         } else {
-            add(row("应用", "有新版本", bold: true) { AppsWindow.show() })
+            add(row(LT("应用"), LT("有新版本"), bold: true) { AppsWindow.show() })
         }
-        add(action("设置") { SettingsWindow.show() })
+        add(action(LT("设置")) { SettingsWindow.show() })
         if m.updateFound != nil {      // 点开照样现查：自动检查找到的那一版之后可能又发了新的
-            add(row("检查更新", "有新版本", bold: true) { Updater.show() })
+            add(row(LT("检查更新"), LT("有新版本"), bold: true) { Updater.show() })
         } else {
-            add(action("检查更新") { Updater.show() })
+            add(action(LT("检查更新")) { Updater.show() })
         }
         menu.addItem(.separator())
-        let quit = action("退出螺壳") { NSApp.terminate(nil) }
+        let quit = action(LT("退出螺壳")) { NSApp.terminate(nil) }
         quit.keyEquivalent = "q"
         add(quit)
     }
@@ -161,8 +161,8 @@ final class MenuBar: NSObject, NSMenuDelegate {
     private func add(_ i: NSMenuItem) { menu.addItem(i) }
 
     private func errorActions() {
-        add(action("重新启动螺壳") { HubModel.shared.restartHub() })
-        add(action("导出诊断信息") { Diagnostics.export(model: HubModel.shared) })
+        add(action(LT("重新启动螺壳")) { HubModel.shared.restartHub() })
+        add(action(LT("导出诊断信息")) { Diagnostics.export(model: HubModel.shared) })
     }
 
     /// 左边是什么、右边右对齐的值（灰；有新版本时加粗、不用红色）
@@ -171,7 +171,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
     private func row(_ label: String, _ value: String, bold: Bool = false, run: (() -> Void)? = nil) -> NSMenuItem {
         let i = run.map { action(label, $0) } ?? NSMenuItem(title: label, action: nil, keyEquivalent: "")
         let font = NSFont.menuFont(ofSize: 0)
-        let s = NSMutableAttributedString(string: label + "：", attributes: [.font: font])
+        let s = NSMutableAttributedString(string: label + LT("："), attributes: [.font: font])
         s.append(NSAttributedString(string: value, attributes: [
             .font: bold ? NSFont.boldSystemFont(ofSize: font.pointSize) : font,
             .foregroundColor: bold ? NSColor.labelColor : NSColor.secondaryLabelColor,
@@ -214,7 +214,7 @@ enum SettingsWindow {
         if let w = window, w.isVisible { Uninstall.bringFront(w); return }
         let host = NSHostingController(rootView: SettingsView().environmentObject(HubModel.shared))
         let w = NSWindow(contentViewController: host)
-        w.title = "螺壳设置"
+        w.title = LT("螺壳设置")
         w.styleMask = [.titled, .closable]
         w.center()
         w.isReleasedWhenClosed = false

@@ -41,5 +41,8 @@ final class RailTaskTests: XCTestCase {
         XCTAssertEqual(RailTask.since("2026-11-12", now: now), "11 月 12 日")
         XCTAssertEqual(RailTask.since("2025-11-12", now: now), "2025 年 11 月 12 日")
         XCTAssertNil(RailTask.since(nil, now: now))
+        XCTAssertEqual(RailTask.since("2026-11-12", now: now, english: true), "Nov 12")
+        XCTAssertEqual(RailTask.since("2025-11-12", now: now, english: true), "Nov 12, 2025")
+        XCTAssertEqual(RailTask.since("2026-13-01", now: now, english: true), "2026-13-01")
     }
 }

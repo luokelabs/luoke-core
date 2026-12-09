@@ -434,7 +434,7 @@ final class HubModel: ObservableObject {
             let free = (try? URL(fileURLWithPath: NSHomeDirectory()).resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage) ?? 0
             if free < need {      // 不弹窗，写在这一行下面（10-23）
                 tierErrorTier = tier
-                tierError = "磁盘空间不够：换这一档要下载 \(Diagnostics.humanSize(Manifests.itemSize(b)))，现在只剩 \(Diagnostics.humanSize(free))。"
+                tierError = LT("磁盘空间不够：换这一档要下载 \(Diagnostics.humanSize(Manifests.itemSize(b)))，现在只剩 \(Diagnostics.humanSize(free))。")
                 return
             }
         }

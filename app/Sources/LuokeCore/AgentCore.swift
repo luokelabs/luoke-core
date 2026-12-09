@@ -36,40 +36,40 @@ struct CoreNotice: Equatable {
     /// 出错了 > 已暂停 > 下载中 > 有新版本
     static func top(status: HubStatus?, unreachable: Bool, updateFound: Bool) -> CoreNotice? {
         if unreachable || status?.state == .error {
-            return CoreNotice(kind: .error, text: "出错了", detail: "螺壳的模型没在运行，生成、整理这些先做不了。重新启动螺壳一般就好了。",
-                              actionLabel: "重新启动螺壳", action: .restart)
+            return CoreNotice(kind: .error, text: LT("出错了"), detail: LT("螺壳的模型没在运行，生成、整理这些先做不了。重新启动螺壳一般就好了。"),
+                              actionLabel: LT("重新启动螺壳"), action: .restart)
         }
         if let st = status {
             if st.backgroundState != "running" { return paused(st.backgroundReasons) }
-            if st.downloading { return CoreNotice(kind: .downloading, text: "下载中") }
+            if st.downloading { return CoreNotice(kind: .downloading, text: LT("下载中")) }
         }
-        if updateFound { return CoreNotice(kind: .update, text: "有新版本", action: .update) }
+        if updateFound { return CoreNotice(kind: .update, text: LT("有新版本"), action: .update) }
         return nil
     }
 
     /// 后台为什么暂停（主控 /status 的 background.reasons），几个原因同时在时说最该先处理的那个
     static func paused(_ reasons: [String]) -> CoreNotice {
         if reasons.contains("battery_no_large_model") {
-            return CoreNotice(kind: .paused, text: "已暂停",
-                              detail: "在用电池，按设置不运行大模型：后台的整理和要用大模型的事先不做，接上电源就接着做。想在电池上也用，在「设置 · 通用」的「用电池时」里改。")
+            return CoreNotice(kind: .paused, text: LT("已暂停"),
+                              detail: LT("在用电池，按设置不运行大模型：后台的整理和要用大模型的事先不做，接上电源就接着做。想在电池上也用，在「设置 · 通用」的「用电池时」里改。"))
         }
         if reasons.contains("battery") {
-            return CoreNotice(kind: .paused, text: "已暂停",
-                              detail: "正在用电池，后台的整理先不做，免得费电；接上电源就接着做。想在电池上也做，在「设置 · 通用」的「用电池时」里选「照常运行」。")
+            return CoreNotice(kind: .paused, text: LT("已暂停"),
+                              detail: LT("正在用电池，后台的整理先不做，免得费电；接上电源就接着做。想在电池上也做，在「设置 · 通用」的「用电池时」里选「照常运行」。"))
         }
         if reasons.contains("low_power") {
-            return CoreNotice(kind: .paused, text: "已暂停", detail: "这台 Mac 开着低电量模式，后台的整理先不做；关掉低电量模式就接着做。想在低电量模式下也做，在「设置 · 通用」里关掉「低电量模式时暂停」。",
-                              actionLabel: "打开电池设置", action: .batterySettings)
+            return CoreNotice(kind: .paused, text: LT("已暂停"), detail: LT("这台 Mac 开着低电量模式，后台的整理先不做；关掉低电量模式就接着做。想在低电量模式下也做，在「设置 · 通用」里关掉「低电量模式时暂停」。"),
+                              actionLabel: LT("打开电池设置"), action: .batterySettings)
         }
         if reasons.contains("thermal") {
-            return CoreNotice(kind: .paused, text: "已暂停", detail: "这台 Mac 有点热，后台的整理先歇一会儿，凉下来会自己接着做。",
-                              actionLabel: "知道了", action: .dismiss)
+            return CoreNotice(kind: .paused, text: LT("已暂停"), detail: LT("这台 Mac 有点热，后台的整理先歇一会儿，凉下来会自己接着做。"),
+                              actionLabel: LT("知道了"), action: .dismiss)
         }
         if reasons.contains("memory") {
-            return CoreNotice(kind: .paused, text: "已暂停", detail: "内存有点紧，后台的整理先等等，别的程序腾出内存后会自己接着做。",
-                              actionLabel: "知道了", action: .dismiss)
+            return CoreNotice(kind: .paused, text: LT("已暂停"), detail: LT("内存有点紧，后台的整理先等等，别的程序腾出内存后会自己接着做。"),
+                              actionLabel: LT("知道了"), action: .dismiss)
         }
-        return CoreNotice(kind: .paused, text: "已暂停", detail: "后台的整理暂时停着，条件好了会自己接着做。", actionLabel: "知道了", action: .dismiss)
+        return CoreNotice(kind: .paused, text: LT("已暂停"), detail: LT("后台的整理暂时停着，条件好了会自己接着做。"), actionLabel: LT("知道了"), action: .dismiss)
     }
 }
 
@@ -91,9 +91,9 @@ struct RailTask: Equatable {
             let tool = r["tool"] as? String
             let title: String
             switch r["kind"] as? String {
-            case "endpoint": title = "本机接口 · " + ModelName.display(r["name"] as? String ?? "")
-            case "job": title = (r["title"] as? String) ?? "后台任务"
-            default: title = "在用模型"
+            case "endpoint": title = LT("本机接口 · \(ModelName.display(r["name"] as? String ?? ""))")
+            case "job": title = (r["title"] as? String) ?? LT("后台任务")
+            default: title = LT("在用模型")
             }
             out.append(RailTask(id: r["id"] as? String ?? UUID().uuidString, tool: tool, title: title,
                                 state: .running(fraction: (r["fraction"] as? NSNumber)?.doubleValue)))
@@ -114,17 +114,23 @@ struct RailTask: Equatable {
             default: wait = nil
             }
             out.append(RailTask(id: q["id"] as? String ?? UUID().uuidString, tool: tool,
-                                title: (q["title"] as? String) ?? "后台任务", state: .queued(wait)))
+                                title: (q["title"] as? String) ?? LT("后台任务"), state: .queued(wait)))
         }
         return out
     }
 
-    /// 「11 月 12 日」；不是今年的带上年份。主控给的是 YYYY-MM-DD，认不出就原样
-    static func since(_ ymd: String?, now: Date = Date()) -> String? {
+    /// 「11 月 12 日」；不是今年的带上年份。主控给的是 YYYY-MM-DD，认不出就原样。
+    /// 英文界面写「Nov 12」「Nov 12, 2025」
+    static func since(_ ymd: String?, now: Date = Date(), english: Bool = ltEnglish) -> String? {
         guard let ymd else { return nil }
         let p = ymd.split(separator: "-").compactMap { Int($0) }
         guard p.count == 3 else { return ymd }
         let year = Calendar.current.component(.year, from: now)
+        if english {
+            let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+            guard (1...12).contains(p[1]) else { return ymd }
+            return "\(months[p[1] - 1]) \(p[2])" + (p[0] == year ? "" : ", \(p[0])")
+        }
         return (p[0] == year ? "" : "\(p[0]) 年 ") + "\(p[1]) 月 \(p[2]) 日"
     }
 }
@@ -723,7 +729,7 @@ final class AgentCore: NSObject, NSWindowDelegate, WindowHost {
     func appsSnapshot() -> HostApps? {
         let rows = AppsSnapshot.entries(apps).map(Self.hostRow)
         let notice = AppsSnapshot.notice(phase: apps.phase, imeAdded: apps.imeAdded, rows: apps.rows).map { n in
-            HostAppsNotice(text: n.text, ok: n.ok, action: n.keyboardSettingsFor.map { ("打开键盘设置", $0, HostAppAction.openKeyboardSettings) })
+            HostAppsNotice(text: n.text, ok: n.ok, action: n.keyboardSettingsFor.map { (LT("打开键盘设置"), $0, HostAppAction.openKeyboardSettings) })
         }
         return HostApps(rows: rows, notice: notice)
     }
@@ -836,7 +842,7 @@ final class AgentCore: NSObject, NSWindowDelegate, WindowHost {
         let st = hub.status
         let login: HostLoginItem
         if let e = loginError {
-            login = .error("没设置上：" + e)
+            login = .error(LT("没设置上：\(e)"))
         } else {
             switch SMAppService.mainApp.status {
             case .enabled: login = .on
@@ -846,7 +852,7 @@ final class AgentCore: NSObject, NSWindowDelegate, WindowHost {
         }
         let release = st?.release ?? Updater.myRelease
         let last = UserDefaults.standard.double(forKey: Updater.lastKey)
-        let general = HostGeneral(loginItem: login, currentVersion: release.isEmpty ? "开发版" : SettingsSnapshot.versionText(release),
+        let general = HostGeneral(loginItem: login, currentVersion: release.isEmpty ? LT("开发版") : SettingsSnapshot.versionText(release),
                                   latestVersion: hub.updateFound?.tag, lastChecked: last > 0 ? Date(timeIntervalSince1970: last) : nil,
                                   powerMode: HostPowerMode(rawValue: st?.powerMode ?? "") ?? .balanced,
                                   batteryMode: HostBatteryMode(rawValue: st?.batteryMode ?? "") ?? .light,
@@ -869,7 +875,7 @@ final class AgentCore: NSObject, NSWindowDelegate, WindowHost {
                                port: e["port"] as? Int ?? e["want_port"] as? Int ?? 0, models: e["models"] as? [String] ?? [],
                                hasKey: !(e["key"] as? String ?? "").isEmpty, error: endpointError)
         let models = HostModels(tiers: tiers.map(Self.hostTier), catalog: catalog.map(Self.hostModelRow), metered: hub.meteredNetwork, advanced: api)
-        let privacy = HostPrivacy(dataLine: "模型在这台 Mac 上跑，数据只存在这台 Mac 上，没有遥测。", systemChecks: systemChecks())
+        let privacy = HostPrivacy(dataLine: LT("模型在这台 Mac 上跑，数据只存在这台 Mac 上，没有遥测。"), systemChecks: systemChecks())
         return HostSettings(general: general, models: models, privacy: privacy)
     }
 
@@ -897,7 +903,7 @@ final class AgentCore: NSObject, NSWindowDelegate, WindowHost {
         var out: [HostSystemCheck] = []
         if let n = notificationAuth {
             let ok = ["authorized", "provisional", "ephemeral"].contains(n.status) && n.alerts
-            out.append(HostSystemCheck(key: HostSystemCheck.notifications, name: "通知", ok: ok, detail: ok ? nil : "主动提醒要用"))
+            out.append(HostSystemCheck(key: HostSystemCheck.notifications, name: LT("通知"), ok: ok, detail: ok ? nil : LT("主动提醒要用")))
         }
         let states = HostPermissions.current()
         var users: [String: [String]] = [:]
@@ -906,9 +912,9 @@ final class AgentCore: NSObject, NSWindowDelegate, WindowHost {
         }
         for (id, apps) in users.sorted(by: { $0.key < $1.key }) {
             guard let s = states[id] else { continue }
-            let name = id == "fda" ? "完全磁盘访问" : (id == "photos" ? "照片" : id)
+            let name = id == "fda" ? LT("完全磁盘访问") : (id == "photos" ? LT("照片") : id)
             // key 和应用清单里权限的 id 同一套：主窗口按它和螺壳级权限去重
-            out.append(HostSystemCheck(key: id, name: name, ok: s == "granted", detail: apps.joined(separator: "、") + "要用"))
+            out.append(HostSystemCheck(key: id, name: name, ok: s == "granted", detail: LT("\(apps.joined(separator: LT("、")))要用")))
         }
         return out
     }
@@ -955,11 +961,11 @@ final class AgentCore: NSObject, NSWindowDelegate, WindowHost {
         guard let key = endpointInfo["key"] as? String, !key.isEmpty else { endpoint(nil); return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(key, forType: .string)
-        model.show("密钥已复制")
+        model.show(LT("密钥已复制"))
     }
 
     func rotateLocalAPIKey() {
-        endpoint({ _ = try $0.request("POST", "/endpoint/key") }, said: "换了新密钥，用旧密钥的程序要重新填")
+        endpoint({ _ = try $0.request("POST", "/endpoint/key") }, said: LT("换了新密钥，用旧密钥的程序要重新填"))
     }
 
     func retryDownloads() { HubModel.shared.retryDownloads() }
@@ -983,13 +989,13 @@ final class AgentCore: NSObject, NSWindowDelegate, WindowHost {
                     case .success(let f):
                         UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Updater.lastKey)
                         HubModel.shared.updateFound = f
-                        self.model.show(f.map { "有新版本 \($0.tag)" } ?? "已是最新")
+                        self.model.show(f.map { LT("有新版本 \($0.tag)") } ?? LT("已是最新"))
                     case .failure(Updater.Failure.needsMacOS(let tag, let v)):
                         UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Updater.lastKey)
                         HubModel.shared.updateFound = nil
                         self.model.show(Updater.Failure.needsMacOS(tag: tag, macOS: v).localizedDescription)
                     case .failure(let e):
-                        self.model.show("没查成：" + e.localizedDescription)
+                        self.model.show(LT("没查成：\(e.localizedDescription)"))
                     }
                     self.settingsChanged()
                 }
@@ -1193,7 +1199,7 @@ final class AgentProcess {
         guard process == nil, !quitting else { return }
         // 旧的「螺壳 agent.app」还在跑：它占着同一个数据目录。等它退出再起（核心自己也有锁，见 exited 的 3）
         if Self.oldAgentRunning() {
-            onProblem?("旧的「螺壳 agent」还在运行：在菜单栏它的图标里退出它，再把它从「应用程序」里删掉，这里就接上了。")
+            onProblem?(LT("旧的「螺壳 agent」还在运行：在菜单栏它的图标里退出它，再把它从「应用程序」里删掉，这里就接上了。"))
             waitForOldToQuit()
             return
         }
@@ -1203,7 +1209,7 @@ final class AgentProcess {
             try fm.createDirectory(at: Self.memory.deletingLastPathComponent(), withIntermediateDirectories: true)
             try fm.createDirectory(at: AppInfo.envDir.appendingPathComponent("run"), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         } catch {
-            onProblem?("螺壳的核心起不来：\(error.localizedDescription)")
+            onProblem?(LT("螺壳的核心起不来：\(error.localizedDescription)"))
             retry()
             return
         }
@@ -1240,7 +1246,7 @@ final class AgentProcess {
             onProblem?(nil)
         } catch {
             host?.stop()
-            onProblem?("螺壳的核心起不来。")
+            onProblem?(LT("螺壳的核心起不来。"))
             retry()
         }
     }
@@ -1257,13 +1263,13 @@ final class AgentProcess {
         case 3:             // 这个数据目录已经有一个核心在跑：不抢它的。刚停掉的螺壳的核心要几秒才退完，先勤看几次，再隔一分钟看
             if Date().timeIntervalSince(startedAt) >= 60 { lockedTries = 0 }     // 稳定跑过一阵以后才撞上的：重新从勤看开始
             lockedTries += 1
-            onProblem?(lockedTries <= 10 ? "正在接上螺壳的核心…"
-                                         : "另一个螺壳的核心在用这份数据（多半是另一个螺壳还开着）：退出它以后，这里就接上了。")
+            onProblem?(lockedTries <= 10 ? LT("正在接上螺壳的核心…")
+                                         : LT("另一个螺壳的核心在用这份数据（多半是另一个螺壳还开着）：退出它以后，这里就接上了。"))
             retry(after: lockedTries <= 10 ? 3 : 60)
         default:
             lockedTries = 0
             if Date().timeIntervalSince(startedAt) >= 60 { backoff = 2 }     // 稳定跑过一阵才停的：不接着上次的等待
-            onProblem?("螺壳的核心停了，正在重新启动…")
+            onProblem?(LT("螺壳的核心停了，正在重新启动…"))
             NSLog("agent 核心退出了（%d），%.0f 秒后重起", code, backoff)
             retry()
         }

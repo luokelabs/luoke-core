@@ -562,9 +562,9 @@ struct LKTitle: View {
                                  lastChecked: Date(), powerMode: .balanced, batteryMode: .light),
             models: HostModels(tiers: tiers.map(AgentCore.hostTier), catalog: catalog.map(AgentCore.hostModelRow),
                                advanced: HostLocalAPI(enabled: true, address: "127.0.0.1", port: 17861, models: ["luoke"], hasKey: true)),
-            privacy: HostPrivacy(dataLine: "模型在这台 Mac 上跑，数据只存在这台 Mac 上，没有遥测。",
-                                 systemChecks: [HostSystemCheck(key: HostSystemCheck.notifications, name: "通知", ok: true),
-                                                HostSystemCheck(key: "fda", name: "完全磁盘访问", ok: false, detail: "螺壳扫描要用")]))
+            privacy: HostPrivacy(dataLine: LT("模型在这台 Mac 上跑，数据只存在这台 Mac 上，没有遥测。"),
+                                 systemChecks: [HostSystemCheck(key: HostSystemCheck.notifications, name: LT("通知"), ok: true),
+                                                HostSystemCheck(key: "fda", name: LT("完全磁盘访问"), ok: false, detail: LT("\("螺壳扫描")要用"))]))
     }
 }
 #endif
@@ -747,8 +747,8 @@ enum UIRender {
                        size: NSSize(width: 1280, height: 760))
         }
         // 主窗口左下角那一行（CoreNotice → WindowModel.sidebarNotice）：和 logo 共存，有事才出现
-        let notices: [(String, SidebarNotice.Kind, String)] = [("main-notice-update", .update, "有新版本"), ("main-notice-error", .error, "出错了"),
-                                                               ("main-notice-downloading", .downloading, "下载中")]
+        let notices: [(String, SidebarNotice.Kind, String)] = [("main-notice-update", .update, LT("有新版本")), ("main-notice-error", .error, LT("出错了")),
+                                                               ("main-notice-downloading", .downloading, LT("下载中"))]
         for (name, kind, text) in notices {
             for (suffix, scheme) in [("", ColorScheme.light), ("-dark", ColorScheme.dark)] {
                 let wm = WindowModel(defaults: UserDefaults(suiteName: "luoke-render-ui"))
