@@ -112,11 +112,11 @@ class RecipeTest(unittest.TestCase):
         self.assertEqual(r.speed("qwen3.5-9b-4bit", "128", "prefill_tok_s", 1), 200)
 
     def test_dev_recipe_pins_luoke_engine(self):
-        # 开发配方（出版的模板）钉的引擎：版本、tag v0.1.4 的完整提交号、起引擎的三个开关。换引擎、删开关都要改这里
+        # 开发配方（出版的模板）钉的引擎：版本、tag v0.1.5 的完整提交号、起引擎的三个开关。换引擎、删开关都要改这里
         eng = Recipe.load(RECIPE).engine
-        self.assertEqual(eng["version"], "luoke-engine-0.1.4")
+        self.assertEqual(eng["version"], "luoke-engine-0.1.5")
         self.assertRegex(eng["commit"], r"\A[0-9a-f]{40}\Z")
-        self.assertEqual(eng["commit"], "09778c96b2867298120f4f8e0617833f04710a54")
+        self.assertEqual(eng["commit"], "6767afb829002273175adf22bb9ddde97db3c636")
         self.assertEqual(eng["serve_args"], ["--draft-tokens", "16", "--calibrate-drafts", "--json-compact"])
         self.assertEqual(eng.get("log_level"), "info")
         for k in ("app", "python", "site"):       # 只有 oMLX 那条路用

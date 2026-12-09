@@ -126,10 +126,20 @@ if [ -n "$agent_src" ]; then
   dst="$app/Contents/Resources/agent"
   mkdir -p "$dst"
   # 提示词文件（luoke_agent/prompts/ 下的 .txt、.json，顶层 ADR 0019）跟着包走：漏了它们，agent 的模型任务就没有提示词
+  # 界面语言的译文表（luoke_agent/l10n/*.json）也要带：漏了它们，i18n.table() 读不到就静默回中文，英文界面下各应用页整页中文
   rsync -a --prune-empty-dirs --exclude='__pycache__/' --include='*/' --include='*.py' --include='*.html' \
-    --include='prompts/*.txt' --include='prompts/*.json' --exclude='*' \
+    --include='prompts/*.txt' --include='prompts/*.json' --include='l10n/*.json' --exclude='*' \
     "$agent_src/luoke_agent" "$agent_src/vendor" "$dst/"
   cp "$agent_src/vendor/luoke_mem.VERSION" "$dst/vendor/"
+  # luoke_agent 里的每个文件都要进包：上面按后缀收，agent 新加一类文件时这里会漏，而且漏了不报错（译文表就这样漏过一次）。
+  # 有 git 就按它收录的文件比，没有（导出的源码）就按目录里的文件比；只跳过 __pycache__ 和 .DS_Store
+  if git -C "$agent_src" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    agent_files=$(git -C "$agent_src" ls-files -- luoke_agent)
+  else
+    agent_files=$(cd "$agent_src" && find luoke_agent -type f ! -path '*/__pycache__/*' ! -name .DS_Store)
+  fi
+  missing=$(printf '%s\n' "$agent_files" | while IFS= read -r f; do [ -z "$f" ] || [ -f "$dst/$f" ] || echo "$f"; done)
+  [ -z "$missing" ] || { echo "agent 的这些文件没拷进包（app/build_app.sh 里 rsync 的 --include 要加上）：" >&2; echo "$missing" >&2; exit 1; }
   "$app/Contents/Resources/python/bin/python3" -B -m compileall -q -j 0 "$dst" >/dev/null
   # 许可：agent、LuokeWindow、LuokeA2UI 是 Apache-2.0（给工具拷的几个文件另有 MIT，见 NOTICE）
   mkdir -p "$app/Contents/Resources/licenses/luoke-agent"

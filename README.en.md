@@ -47,7 +47,7 @@ Running the hub process directly, without packaging:
 
 ```bash
 python3 -m luoke_core serve --recipe recipes/dev.json --model-dir <model dir> --env <env dir> --socket /tmp/luoke-hub.sock \
-    --bundled-engine <luoke-engine binary> --bundled-engine-version 0.1.4
+    --bundled-engine <luoke-engine binary> --bundled-engine-version 0.1.5
 python3 tools/hub_smoke.py --socket /tmp/luoke-hub.sock      # exercises every endpoint; --dispatch also tests dispatch
 ```
 
