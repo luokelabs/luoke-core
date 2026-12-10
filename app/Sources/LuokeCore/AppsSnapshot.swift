@@ -91,7 +91,7 @@ enum AppsSnapshot {
         var out: [String] = []
         if r.size > 0 { out.append(LT("约 \(Diagnostics.humanSize(r.size))")) }
         if let t = r.minTier, let gb = Int(t), gb > 16 { out.append(LT("\(gb) GB 内存起能用")) }
-        let needs = r.needs.map(\.title)
+        let needs = r.needs.map { LTData($0.title) }
         if !needs.isEmpty { out.append(LT("要开：\(needs.joined(separator: LT("、")))")) }
         return out
     }

@@ -112,7 +112,7 @@ private struct StartingView: View {
     var body: some View {
         HStack(spacing: 12) {
             ProgressView().controlSize(.small)
-            Text("正在启动…").font(.system(size: 13))
+            Text(LT("正在启动…")).font(.system(size: 13))
         }
         .padding(.horizontal, 32)
         .padding(.vertical, 24)

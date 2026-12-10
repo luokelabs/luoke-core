@@ -34,7 +34,7 @@ enum SearchActivation {
             return true
         }
         let m = SearchActivationModel(upgraded: upgraded, done: done)
-        switch MainWindow.present(hostID, title: "开启螺壳搜索", style: .card, canLeave: { m.phase != .working }, { SearchActivationView(model: m) }) {
+        switch MainWindow.present(hostID, title: LT("开启螺壳搜索"), style: .card, canLeave: { m.phase != .working }, { SearchActivationView(model: m) }) {
         case .busy: return false
         case .shown: model = m; m.load(); return true
         case .noWindow: break
@@ -45,7 +45,7 @@ enum SearchActivation {
         // 不要用 .preferredContentSize：窗口高度在两个值之间来回跳，排版次数超限，AppKit 直接让进程崩掉。
         // 默认的 sizingOptions 跟着内容变高，设置里另有文件夹时列表更长也够用
         let w = NSWindow(contentViewController: host)
-        w.title = "开启螺壳搜索"
+        w.title = LT("开启螺壳搜索")
         w.styleMask = [.titled, .closable]
         w.setContentSize(host.view.fittingSize)     // 先定大小再居中：还没排版时窗口只有 1 点宽，居中是歪的
         w.center()
@@ -122,10 +122,10 @@ final class SearchActivationModel: ObservableObject {
         self.upgraded = upgraded
         self.done = done.map { [$0] } ?? []
         let home = FileManager.default.homeDirectoryForCurrentUser
-        let inside = [("桌面", "Desktop"), ("文稿", "Documents"), ("下载", "Downloads")].map {
+        let inside = [(LT("桌面"), "Desktop"), (LT("文稿"), "Documents"), (LT("下载"), "Downloads")].map {
             Probe(title: $0.0, folder: home.appendingPathComponent($0.1))
         }
-        places = [Place(id: Self.homeID, title: "个人文件夹", folder: home, probes: inside, chosen: true)]
+        places = [Place(id: Self.homeID, title: LT("个人文件夹"), folder: home, probes: inside, chosen: true)]
         // iCloud 云盘在资源库里，搜索走个人文件夹时不进去，另算一项。写整个 Mobile Documents，不只 CloudDocs：访达里的「iCloud 云盘」
         // 还有各应用的文件夹（Pages、Numbers、Obsidian 的库……），都在 Mobile Documents/<应用>/Documents 下面。
         // 没开 iCloud 云盘的 Mac 上没有 CloudDocs：不列
@@ -134,17 +134,17 @@ final class SearchActivationModel: ObservableObject {
             places.append(Place(id: icloud.path, title: Self.iCloudTitle, folder: icloud,
                                 probes: [Probe(title: Self.iCloudTitle, folder: icloud)], chosen: true))
         }
-        places.append(Place(id: "photos", title: "照片图库", folder: nil, probes: [], chosen: false))
+        places.append(Place(id: "photos", title: LT("照片图库"), folder: nil, probes: [], chosen: false))
     }
 
-    static let iCloudTitle = "iCloud 云盘"
-    var hasICloud: Bool { places.contains { $0.title == Self.iCloudTitle } }
+    static var iCloudTitle: String { LT("iCloud 云盘") }
+    var hasICloud: Bool { places.contains { $0.folder?.lastPathComponent == "Mobile Documents" } }
 
     /// 卡片上那句说明：没开 iCloud 云盘的 Mac 上不列这一项，这句也不提它
     static func intro(iCloud: Bool) -> String {
-        let places = iCloud ? "个人文件夹和 iCloud 云盘" : "个人文件夹"
-        let asks = iCloud ? "桌面、文稿、下载和 iCloud 云盘" : "桌面、文稿和下载"
-        return "默认搜你的\(places)里的文档、图片、视频；隐藏的文件夹、资源库、代码项目不读。点「开启」后，macOS 会逐个问你让不让螺壳读\(asks)。"
+        let places = iCloud ? LT("个人文件夹和 iCloud 云盘") : LT("个人文件夹")
+        let asks = iCloud ? LT("桌面、文稿、下载和 iCloud 云盘") : LT("桌面、文稿和下载")
+        return LT("默认搜你的\(places)里的文档、图片、视频；隐藏的文件夹、资源库、代码项目不读。点「开启」后，macOS 会逐个问你让不让螺壳读\(asks)。")
     }
 
     var anyChosen: Bool { places.contains { $0.chosen } }
@@ -265,8 +265,8 @@ struct SearchActivationView: View {
             HStack(spacing: 12) {
                 LKAppIcon(accessory: SearchHelper.accessory, size: 36)
                 VStack(alignment: .leading, spacing: 2) {
-                    if host != .card { Text("开启螺壳搜索").font(.system(size: 18, weight: .semibold)) }     // 主窗口的卡片自己有标题
-                    Text(model.upgraded ? "搜索收进了螺壳，要在螺壳名下重新允许一次。建好的索引都在。" : "按内容找到你的文件。索引只在这台 Mac 上。")
+                    if host != .card { Text(LT("开启螺壳搜索")).font(.system(size: 18, weight: .semibold)) }     // 主窗口的卡片自己有标题
+                    Text(model.upgraded ? LT("搜索收进了螺壳，要在螺壳名下重新允许一次。建好的索引都在。") : LT("按内容找到你的文件。索引只在这台 Mac 上。"))
                         .font(.system(size: 13)).foregroundStyle(Color.lkMuted).fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -288,14 +288,14 @@ struct SearchActivationView: View {
             Spacer(minLength: 0)
             HStack {
                 if model.deniedAny && model.phase != .working {
-                    Button("打开系统设置") { model.openSystemSettings() }.buttonStyle(LKSecondaryButton(ghost: true))
+                    Button(LT("打开系统设置")) { model.openSystemSettings() }.buttonStyle(LKSecondaryButton(ghost: true))
                 }
                 Spacer()
                 if model.phase == .partly {
-                    Button("好") { SearchActivation.close() }.buttonStyle(LKPrimaryButton())
+                    Button(LT("好")) { SearchActivation.close() }.buttonStyle(LKPrimaryButton())
                 } else {
-                    Button("以后再说") { SearchActivation.close() }.buttonStyle(LKSecondaryButton()).disabled(model.phase == .working)
-                    Button([.idle, .working].contains(model.phase) ? "开启" : "再试一次") { model.start() }
+                    Button(LT("以后再说")) { SearchActivation.close() }.buttonStyle(LKSecondaryButton()).disabled(model.phase == .working)
+                    Button([.idle, .working].contains(model.phase) ? LT("开启") : LT("再试一次")) { model.start() }
                         .buttonStyle(LKPrimaryButton()).disabled(model.phase == .working || !model.anyChosen || !model.loaded)
                 }
             }
@@ -307,22 +307,22 @@ struct SearchActivationView: View {
         switch a {
         case .notAsked: EmptyView()
         case .asking: ProgressView().controlSize(.small)
-        case .allowed: LKBadge(text: "已允许", kind: .success)
-        case .partly: LKBadge(text: "部分允许", kind: .warning)
-        case .denied: LKBadge(text: "没允许", kind: .warning)
+        case .allowed: LKBadge(text: LT("已允许"), kind: .success)
+        case .partly: LKBadge(text: LT("部分允许"), kind: .warning)
+        case .denied: LKBadge(text: LT("没允许"), kind: .warning)
         }
     }
 
     @ViewBuilder private var message: some View {
         switch model.phase {
         case .refused:
-            Text((SearchHelper.enabled ? "没有要到权限。" : "没有要到权限，搜索没有开启。") + "macOS 不会再问拒绝过的项：在 系统设置 › 隐私与安全性 里允许螺壳，再点「再试一次」。")
+            Text((SearchHelper.enabled ? LT("没有要到权限。") : LT("没有要到权限，搜索没有开启。")) + LT("macOS 不会再问拒绝过的项：在 系统设置 › 隐私与安全性 里允许螺壳，再点「再试一次」。"))
                 .font(.system(size: 13)).foregroundStyle(Color.lkDangerText).fixedSize(horizontal: false, vertical: true)
         case .partly:
-            Text("已开启。\(model.deniedTitles.joined(separator: "、"))没允许，这部分搜不到。要搜的话，在 系统设置 › 隐私与安全性 里允许螺壳，再跟螺壳说一声。")
+            Text(LT("已开启。\(model.deniedTitles.joined(separator: LT("、")))没允许，这部分搜不到。要搜的话，在 系统设置 › 隐私与安全性 里允许螺壳，再跟螺壳说一声。"))
                 .font(.system(size: 13)).fixedSize(horizontal: false, vertical: true)
         case .failed(let why):
-            Text("没能开启：\(why)").font(.system(size: 13)).foregroundStyle(Color.lkDangerText).fixedSize(horizontal: false, vertical: true)
+            Text(LT("没能开启：\(LTData(why))")).font(.system(size: 13)).foregroundStyle(Color.lkDangerText).fixedSize(horizontal: false, vertical: true)
         default: EmptyView()
         }
     }

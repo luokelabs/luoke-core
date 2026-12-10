@@ -47,7 +47,7 @@ enum SecureInput {
     static func displayName(pid: pid_t) -> String {
         if let n = NSRunningApplication(processIdentifier: pid)?.localizedName, !n.isEmpty { return n }
         if let p = Procs.exePath(pid) { return (p as NSString).lastPathComponent }
-        return "另一个程序"
+        return LT("另一个程序")
     }
 
     static func hint(holder: String) -> String { LT("\(holder) 正在使用安全输入，螺壳输入法暂不可用") }

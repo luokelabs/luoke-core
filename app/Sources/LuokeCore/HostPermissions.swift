@@ -151,7 +151,7 @@ enum PermissionWindow {
         let m = PermissionModel(item: item, enabling: enabling, skipKeepsOff: skipKeepsOff, done: done)
         m.whenReady(ready)
         // 带主窗口：盖在主窗口上的卡片。用户关掉它（不是点按钮）和原来关窗口一样：不再等，done 不调
-        switch MainWindow.present(hostID, title: enabling ? "开启\(item.appName)" : item.title, style: .card,
+        switch MainWindow.present(hostID, title: enabling ? LT("开启\(LTData(item.appName))") : LTData(item.title), style: .card,
                                   closed: { m.stop(); MainWindow.permissionsChanged() }, { PermissionView(model: m) }) {
         case .busy: return false
         case .shown:
@@ -167,7 +167,7 @@ enum PermissionWindow {
         let host = NSHostingController(rootView: PermissionView(model: m))
         // 不用 .preferredContentSize：见 SearchActivation
         let w = NSWindow(contentViewController: host)
-        w.title = enabling ? "开启\(item.appName)" : item.title
+        w.title = enabling ? LT("开启\(LTData(item.appName))") : LTData(item.title)
         w.styleMask = [.titled, .closable]
         w.setContentSize(host.view.fittingSize)
         w.center()
@@ -291,7 +291,7 @@ final class PermissionModel: ObservableObject {
             self.recording = false
             if let why {
                 BundledApps.note("\(self.item.appName)：确认没记下：\(why)")
-                self.failed = "没记下，再试一次。"
+                self.failed = LT("没记下，再试一次。")
                 return
             }
             self.agreed = true
@@ -379,14 +379,14 @@ struct PermissionView: View {
                 LKAppIcon(accessory: model.item.app, size: 36)
                 VStack(alignment: .leading, spacing: 2) {
                     // 主窗口的卡片上标题是主窗口画的（MainWindow.present 给的那句）
-                    if host != .card { Text(model.enabling ? "开启\(model.item.appName)" : model.item.appName).font(.system(size: 18, weight: .semibold)) }
-                    Text("需要「\(model.item.title)」").font(.system(size: 13)).foregroundStyle(Color.lkMuted)
+                    if host != .card { Text(model.enabling ? LT("开启\(LTData(model.item.appName))") : LTData(model.item.appName)).font(.system(size: 18, weight: .semibold)) }
+                    Text(LT("需要「\(LTData(model.item.title))」")).font(.system(size: 13)).foregroundStyle(Color.lkMuted)
                 }
             }
             if !model.item.facts.isEmpty {
                 LKGroup {
                     VStack(alignment: .leading, spacing: 6) {
-                        ForEach(model.item.facts, id: \.self) { Text($0).font(.system(size: 13)).fixedSize(horizontal: false, vertical: true) }
+                        ForEach(model.item.facts, id: \.self) { Text(LTData($0)).font(.system(size: 13)).fixedSize(horizontal: false, vertical: true) }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 16).padding(.vertical, 10)
@@ -395,11 +395,11 @@ struct PermissionView: View {
             // 系统那层给了螺壳、这个应用还没用上：不写「已授权」再摆一个「允许」（#181：读着像授权了按钮没变），
             // 写清是螺壳有了、还差让这个应用用
             if model.granted && model.agreed {
-                LKBadge(text: "已授权", kind: .success)
+                LKBadge(text: LT("已授权"), kind: .success)
             } else if model.granted {
-                Text("螺壳已有此权限").font(.system(size: 13)).foregroundStyle(Color.lkMuted)
+                Text(LT("螺壳已有此权限")).font(.system(size: 13)).foregroundStyle(Color.lkMuted)
             } else if model.needsSettings && model.agreed {
-                Text("在系统设置里打开「\(AppInfo.appName)」").font(.system(size: 13))
+                Text(LT("在系统设置里打开「\(AppInfo.appName)」")).font(.system(size: 13))
             }
             if let failed = model.failed {
                 Text(failed).font(.system(size: 13)).foregroundStyle(Color.lkMuted)
@@ -408,17 +408,17 @@ struct PermissionView: View {
                 Spacer()
                 if model.agreed {
                     if model.granted {
-                        Button("完成") { model.finish() }.buttonStyle(LKPrimaryButton())
+                        Button(LT("完成")) { model.finish() }.buttonStyle(LKPrimaryButton())
                     } else {
-                        Button("完成") { model.finish() }.buttonStyle(LKSecondaryButton()).disabled(model.asking)
+                        Button(LT("完成")) { model.finish() }.buttonStyle(LKSecondaryButton()).disabled(model.asking)
                     }
                 } else {
-                    Button(model.enabling ? "跳过" : "以后再说") { model.finish() }.buttonStyle(LKSecondaryButton()).disabled(model.asking || model.recording)
+                    Button(model.enabling ? LT("跳过") : LT("以后再说")) { model.finish() }.buttonStyle(LKSecondaryButton()).disabled(model.asking || model.recording)
                 }
                 if model.granted {
-                    if !model.agreed { Button(model.enabling ? "开启" : "允许\(model.item.appName)使用") { model.allow() }.buttonStyle(LKPrimaryButton()).disabled(model.recording) }
+                    if !model.agreed { Button(model.enabling ? LT("开启") : LT("允许\(LTData(model.item.appName))使用")) { model.allow() }.buttonStyle(LKPrimaryButton()).disabled(model.recording) }
                 } else {
-                    Button(model.needsSettings ? "打开系统设置" : "允许") { model.ask() }.buttonStyle(LKPrimaryButton()).disabled(model.asking || model.recording)
+                    Button(model.needsSettings ? LT("打开系统设置") : LT("允许")) { model.ask() }.buttonStyle(LKPrimaryButton()).disabled(model.asking || model.recording)
                 }
             }
         }

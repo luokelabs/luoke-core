@@ -153,7 +153,7 @@ enum Swap {
         if !fm.fileExists(atPath: logFile.path) { fm.createFile(atPath: logFile.path, contents: nil) }
         let bid = Bundle.main.bundleIdentifier ?? "ai.luoke.core"
         guard let req = requirement(team: CodeSigning.selfTeam, identifier: bid, development: BundledApps.developmentBuild) else {
-            return "螺壳自己的签名读不到，没有升级。原来的螺壳照常能用。"
+            return LT("螺壳自己的签名读不到，没有升级。原来的螺壳照常能用。")
         }
         let prev = Installer.previousDir.appendingPathComponent("\(AppInfo.appName).app")
         let shellCmd = command(admin: admin, waitPID: waitPID, current: current, staged: staged, target: target, previous: prev,
@@ -163,7 +163,7 @@ enum Swap {
         if admin {
             // 标准账户：交给系统的管理员授权框（取消了返回 -128）
             func asStr(_ s: String) -> String { "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\"" }
-            p = Spawn.process("/usr/bin/osascript", ["-e", "do shell script \(asStr(shellCmd)) with prompt \(asStr("螺壳要把新版放进「应用程序」文件夹。")) with administrator privileges"],
+            p = Spawn.process("/usr/bin/osascript", ["-e", "do shell script \(asStr(shellCmd)) with prompt \(asStr(LT("螺壳要把新版放进「应用程序」文件夹。"))) with administrator privileges"],
                               access: .luoke)
         } else {
             p = Spawn.process("/bin/sh", ["-c", shellCmd], access: .luoke)
@@ -174,12 +174,12 @@ enum Swap {
         let err = Pipe()
         p.standardError = err
         p.standardOutput = FileHandle.nullDevice
-        do { try p.run() } catch { return "起不了换包脚本（\(error.localizedDescription)）" }
+        do { try p.run() } catch { return LT("起不了换包脚本（\(error.localizedDescription)）") }
         p.waitUntilExit()
         if p.terminationStatus == 0 { return nil }
         let msg = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        if msg.contains("-128") { return "没有授权，新版没装上。原来的螺壳照常能用。" }
-        return "没能起换包脚本：\(msg.trimmingCharacters(in: .whitespacesAndNewlines))"
+        if msg.contains("-128") { return LT("没有授权，新版没装上。原来的螺壳照常能用。") }
+        return LT("没能起换包脚本：\(msg.trimmingCharacters(in: .whitespacesAndNewlines))")
     }
 
     /// 启动时取走上一次换包的结果（取完就删）：nil = 没换过包；(true, _) = 成了；(false, 原因) = 没成，现在跑的是放回的旧版

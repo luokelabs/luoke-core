@@ -97,7 +97,7 @@ enum ScanElevate {
         guard let args = params["args"] as? [String], valid(args) else { return failed("参数不对，没有动任何东西") }
         guard CodeSigning.selfTeam != nil else { return failed("开发版不能删系统目录里的东西") }
         guard let me = Bundle.main.executablePath else { return failed("删除程序没能准备好") }
-        let prompt = String((params["prompt"] as? String ?? "").prefix(500))
+        let prompt = ToolWords.scanPrompt(String((params["prompt"] as? String ?? "").prefix(500)))
         let request = FD.json(["args": args, "prompt": prompt])
         one.lock()
         defer { one.unlock() }

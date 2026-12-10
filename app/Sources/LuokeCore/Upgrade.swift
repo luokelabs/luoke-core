@@ -325,7 +325,7 @@ enum UpgradeNotDone {
         if blockedByAppManagement(why) {
             return (LT("macOS 的「App 管理」权限挡住了这次替换。到 系统设置 → 隐私与安全性 → App 管理 里打开「\(AppInfo.appName)」，再检查一次更新。原来的螺壳照常能用。"), true)
         }
-        return (why + LT("。原来的螺壳照常能用。"), false)
+        return (LTData(why) + LT("。原来的螺壳照常能用。"), false)
     }
 
     /// 画进了主窗口答 true；这一份没带主窗口答 false，调用方照旧弹框。

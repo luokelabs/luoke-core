@@ -296,6 +296,20 @@ if dev:
     del plist["CFBundleURLTypes"]      # 开发版不认领 luoke://，免得和装着的正式版抢
 with open(sys.argv[1], "wb") as f:
     plistlib.dump(plist, f)
+# 系统弹窗里的说明跟系统语言走。有了 en.lproj，中文的也要各有一份（没有的话简体、繁体的系统会拿到英文的）
+english = {
+    "NSAppleEventsUsageDescription": "Luoke asks QuickTime Player to play a video or recording from the moment you searched for.",
+    "NSPhotoLibraryUsageDescription": "You turned on searching your photo library. Luoke reads your photos and videos to index what's in them, so you can find them by content. Photos are never changed and never leave this Mac.",
+}
+english.update({k: "Luoke indexes the folders you choose so you can find files by what's in them. The index stays on this Mac."
+                for k, v in plist.items() if v == folders})
+said = {k: v for k, v in plist.items() if k.endswith("UsageDescription")}
+if said:
+    for lang, words in (("zh-Hans", said), ("zh-Hant", said), ("en", {k: english[k] for k in said})):
+        d = os.path.join(os.path.dirname(sys.argv[1]), "Resources", lang + ".lproj")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "InfoPlist.strings"), "wb") as f:
+            plistlib.dump(words, f)
 PY
 printf 'APPL????' > "$app/Contents/PkgInfo"
 codesign --force --deep --sign - "$app"

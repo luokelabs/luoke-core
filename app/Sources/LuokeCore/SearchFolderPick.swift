@@ -71,7 +71,7 @@ enum SearchFolderPick {
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
         panel.canCreateDirectories = false
-        panel.prompt = "搜这个文件夹"
+        panel.prompt = LT("搜这个文件夹")
         panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser
         let chosen: (NSApplication.ModalResponse) -> Void = { r in
             lastClosed = now()
@@ -102,7 +102,7 @@ enum SearchFolderPick {
                     choose: ([String]) -> String? = { SearchHelper.choose(folders: $0, remove: [], photos: nil) }) -> Outcome {
         let path = url.standardizedFileURL.path
         let name = FileManager.default.displayName(atPath: path)
-        guard let have = saved() else { return .failed("读不了螺壳搜索现在的设置，过一会儿再试。") }
+        guard let have = saved() else { return .failed(LT("读不了螺壳搜索现在的设置，过一会儿再试。")) }
         if same(path, have) { return .already(name) }
         guard canRead(URL(fileURLWithPath: path)) else { return .denied(name) }
         if let why = choose([path]) { return .failed(why) }
@@ -128,20 +128,20 @@ enum SearchFolderPick {
     static func text(_ outcome: Outcome) -> (text: String, settings: Bool)? {
         switch outcome {
         case .added: return nil
-        case .already(let name): return ("「\(name)」已经在搜了。", false)
-        case .denied(let name): return ("macOS 没让螺壳读「\(name)」，没加上。在 系统设置 › 隐私与安全性 里允许螺壳，再添加一次。", true)
-        case .failed(let why): return ("没加上：\(why)", false)
+        case .already(let name): return (LT("「\(name)」已经在搜了。"), false)
+        case .denied(let name): return (LT("macOS 没让螺壳读「\(name)」，没加上。在 系统设置 › 隐私与安全性 里允许螺壳，再添加一次。"), true)
+        case .failed(let why): return (LT("没加上：\(LTData(why))"), false)
         }
     }
 
     private static func tell(_ outcome: Outcome) {
         guard let (text, settings) = text(outcome) else { return }
-        switch MainWindow.present(hostID, title: "添加要搜的文件夹", style: .card, closed: { lastClosed = now() },
+        switch MainWindow.present(hostID, title: LT("添加要搜的文件夹"), style: .card, closed: { lastClosed = now() },
                                   { SearchFolderPickView(text: text, settings: settings) }) {
         case .shown, .busy: return          // 忙着的那一块（正问着系统、正在升级）要紧，这句不另弹
         case .noWindow:
             let a = NSAlert()       // 这一份没带主窗口
-            a.messageText = "添加要搜的文件夹"
+            a.messageText = LT("添加要搜的文件夹")
             a.informativeText = text
             a.runModal()
             lastClosed = now()
@@ -163,13 +163,13 @@ struct SearchFolderPickView: View {
             Text(text).font(.system(size: 13)).fixedSize(horizontal: false, vertical: true)
             HStack {
                 if settings {
-                    Button("打开系统设置") {
+                    Button(LT("打开系统设置")) {
                         if let u = URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension") { NSWorkspace.shared.open(u) }
                     }
                     .buttonStyle(LKSecondaryButton(ghost: true))
                 }
                 Spacer()
-                Button("好") { SearchFolderPick.close() }.buttonStyle(LKPrimaryButton())
+                Button(LT("好")) { SearchFolderPick.close() }.buttonStyle(LKPrimaryButton())
             }
         }
         .lkCardBody()

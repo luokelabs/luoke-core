@@ -3370,6 +3370,33 @@ class MinosCheckTest(unittest.TestCase):
             self.assertEqual(sorted(minos_check.check_app(app)[1]), [("Contents/Frameworks/libother.dylib", "26.0")])
 
 
+    def test_the_systems_permission_prompts_come_in_english_too(self):
+        """系统弹窗里的用途说明：英文系统看到英文的，简体、繁体的照旧是中文；新加一条说明忘了写英文时打不了包"""
+        with open(os.path.join(ROOT, "app", "build_app.sh"), encoding="utf-8") as f:
+            block = re.search(r'"\$has_icon" "\$shown" <<\'PY\'\n(.*?)\nPY\n', f.read(), re.S).group(1)
+        with tempfile.TemporaryDirectory() as d:
+            res = os.path.join(d, "Contents", "Resources")
+            os.makedirs(res)
+            path = os.path.join(d, "Contents", "Info.plist")
+
+            def build(**env):
+                subprocess.run([sys.executable, "-I", "-c", block, path, "ai.luoke.core", "螺壳", "1", "0", "1"], check=True,
+                               env={"PATH": os.environ["PATH"], "LUOKE_MIN_MACOS": "26.2", **env})
+            build()
+            self.assertEqual(os.listdir(res), [])          # 没带搜索的包不要权限，也不用这些
+            build(LUOKE_SEARCH_SRC="x")
+            with open(path, "rb") as f:
+                info = {k: v for k, v in plistlib.load(f).items() if k.endswith("UsageDescription")}
+            said = {}
+            for lang in os.listdir(res):
+                with open(os.path.join(res, lang, "InfoPlist.strings"), "rb") as f:
+                    said[lang] = plistlib.load(f)
+            self.assertEqual(sorted(said), ["en.lproj", "zh-Hans.lproj", "zh-Hant.lproj"])
+            self.assertEqual(said["zh-Hans.lproj"], info)
+            self.assertEqual(said["zh-Hant.lproj"], info)
+            self.assertEqual(set(said["en.lproj"]), set(info))
+            self.assertFalse([v for v in said["en.lproj"].values() if re.search("[\u3400-\u9fff]", v)])
+
     def test_min_macos_has_one_source(self):
         """最低 macOS 只在 minos_check.LUOKE_MIN_MACOS 定：build_app.sh 和 package_python_app.py 都从那里读，不各写一个"""
         sys.path.insert(0, os.path.join(ROOT, "tools"))

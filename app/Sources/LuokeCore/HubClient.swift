@@ -29,7 +29,7 @@ final class HubClient {
         addr.sun_family = sa_family_t(AF_UNIX)
         let pathBytes = Array(socketPath.utf8CString)
         guard pathBytes.count <= MemoryLayout.size(ofValue: addr.sun_path) else {
-            throw HubError(status: 0, code: "socket", message: "socket 路径太长")
+            throw HubError(status: 0, code: "socket", message: LT("socket 路径太长"))
         }
         withUnsafeMutableBytes(of: &addr.sun_path) { raw in
             raw.copyBytes(from: pathBytes.map { UInt8(bitPattern: $0) })
@@ -38,7 +38,7 @@ final class HubClient {
         let rc = withUnsafePointer(to: &addr) { p in
             p.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, len) }
         }
-        guard rc == 0 else { throw HubError(status: 0, code: "connect", message: "连不上螺壳：" + String(cString: strerror(errno))) }
+        guard rc == 0 else { throw HubError(status: 0, code: "connect", message: LT("连不上螺壳：") + String(cString: strerror(errno))) }
 
         var payload = Data()
         if let body = body {
@@ -64,7 +64,7 @@ final class HubClient {
             resp.append(buf, count: n)
         }
         guard let sep = resp.range(of: Data("\r\n\r\n".utf8)) else {
-            throw HubError(status: 0, code: "protocol", message: "答复不完整")
+            throw HubError(status: 0, code: "protocol", message: LT("答复不完整"))
         }
         let headText = String(decoding: resp[..<sep.lowerBound], as: UTF8.self)
         let statusLine = headText.split(separator: "\r\n").first ?? ""

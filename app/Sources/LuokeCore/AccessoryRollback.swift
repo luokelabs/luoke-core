@@ -45,11 +45,11 @@ enum AccessoryRollback {
                     let from = o["from"] as? String ?? "", to = o["to"] as? String ?? ""
                     remember(acc, skip: from)
                     if isApp { Accessories.launchResident() }
-                    done("\(c["name"] as? String ?? acc) 已回到上一版本 \(to)",
-                         (isApp ? "" : "下次切换到螺壳输入法时用的就是这一版。") + "换下来的 \(from) 还留着，想用它的话，在这一行的「…」里再选一次就行。", true)
+                    done(LT("\(LTData(c["name"] as? String ?? acc)) 已回到上一版本 \(to)"),
+                         (isApp ? "" : LT("下次切换到螺壳输入法时用的就是这一版。")) + LT("换下来的 \(from) 还留着，想用它的话，在这一行的「…」里再选一次就行。"), true)
                 case .failure(let e):
                     if isApp { Accessories.launchResident() }
-                    done("没能回到上一版本", (e as? HubError)?.message ?? "\(e)", false)
+                    done(LT("没能回到上一版本"), LTData((e as? HubError)?.message ?? "\(e)"), false)
                 }
             }
         }

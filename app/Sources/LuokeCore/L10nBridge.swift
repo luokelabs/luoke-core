@@ -41,6 +41,9 @@ var ltEnglish: Bool {
     #endif
 }
 
+/// 清单、主控给的中文（应用名、权限名、出错的原因）：表里有就译，没有照原样
+func LTData(_ text: String) -> String { LT(LTText(stringLiteral: text)) }
+
 /// 界面上的字：中文原文进，当前语言的字出
 func LT(_ text: LTText) -> String {
     #if canImport(LuokeWindow)

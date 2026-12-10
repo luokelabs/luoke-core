@@ -143,7 +143,7 @@ final class AppsModel: ObservableObject {
             let found = installed.first { $0.accessory == a.id }
             let cur = found?.problem == nil ? found : nil
             let unavailable: String? = Manifests.macOSSatisfies(a.minMacOS) ? nil
-                : "需要 macOS \(a.minMacOS ?? "") 或更新；这台 Mac 是 \(ProcessInfo.processInfo.operatingSystemVersion.majorVersion)"
+                : LT("需要 macOS \(a.minMacOS ?? "") 或更新；这台 Mac 是 \(ProcessInfo.processInfo.operatingSystemVersion.majorVersion)")
             var row = Row(id: a.id, name: a.name, type: a.type, installed: cur?.version, latest: a.version, size: a.size, unavailable: unavailable)
             row.rejected = cur == nil ? found?.problem : nil
             Self.describe(&row, manifest: cur.flatMap(Self.manifest), item: items[a.id], recipe: recipe)
@@ -208,7 +208,7 @@ final class AppsModel: ObservableObject {
         guard let cur = Accessories.installed().first(where: { $0.accessory == row.id }) else { return }
         phase = .updating(row.id)
         fraction = nil
-        progress = "先让\(row.name)退出…"
+        progress = LT("先让\(LTData(row.name))退出…")
         let isApp = cur.type == "app"
         let wasRunning = isApp && Accessories.isRunning(cur.bundleID)
         if isApp { Accessories.noRestart.insert(cur.bundleID) }
@@ -223,8 +223,8 @@ final class AppsModel: ObservableObject {
                     AppPlacement.open(m.app)
                 }
                 let now = Accessories.installed().first { $0.accessory == row.id }?.version ?? ""   // 以装上的为准，不照抄清单
-                self.phase = .done(ok ? (now == row.latest ? "\(row.name)已升级到 \(now)" : "\(row.name)装好了，但装上的是 \(now)，不是清单上的 \(row.latest ?? "")")
-                                      : "\(row.name)没升级上" + (why.isEmpty ? "" : "：\(why)") + "。旧版还在，照常能用。", ok)
+                self.phase = .done(ok ? (now == row.latest ? LT("\(LTData(row.name))已升级到 \(now)") : LT("\(LTData(row.name))装好了，但装上的是 \(now)，不是清单上的 \(row.latest ?? "")"))
+                                      : LT("\(LTData(row.name))没升级上") + (why.isEmpty ? "" : LT("：") + LTData(why)) + LT("。旧版还在，照常能用。"), ok)
                 self.load()
             }
         }
@@ -251,14 +251,14 @@ final class AppsModel: ObservableObject {
 
     /// 主窗口里另一张卡片正忙着（正问着系统），开启的那张没开：说一声，不像点了没反应
     private func notOpened(_ row: Row) {
-        phase = .done("\(row.name)还没开启：螺壳正等着另一件事做完，做完再点「开启」。", false)
+        phase = .done(LT("\(LTData(row.name))还没开启：螺壳正等着另一件事做完，做完再点「开启」。"), false)
     }
 
     private func turnOn(_ row: Row) {
         phase = .updating(row.id)
-        progress = "正在开启\(row.name)…"
+        progress = LT("正在开启\(LTData(row.name))…")
         BundledApps.named(row.id)?.enable { why in
-            self.phase = .done(why.map { "\(row.name)没能开启：\($0)" } ?? "\(row.name)开启了", why == nil)
+            self.phase = .done(why.map { LT("\(LTData(row.name))没能开启：\(LTData($0))") } ?? LT("\(LTData(row.name))开启了"), why == nil)
             self.load()
         }
     }
@@ -266,9 +266,9 @@ final class AppsModel: ObservableObject {
     /// 螺壳里带的应用：停用就在这一行里做，不进卸载窗口
     func disable(_ row: Row) {
         phase = .updating(row.id)
-        progress = "正在停用\(row.name)…"
+        progress = LT("正在停用\(LTData(row.name))…")
         BundledApps.named(row.id)?.disable { why in
-            self.phase = .done(why.map { "\(row.name)没能停用：\($0)" } ?? "\(row.name)停用了，数据都留着。要用时点「开启」。", why == nil)
+            self.phase = .done(why.map { LT("\(LTData(row.name))没能停用：\(LTData($0))") } ?? LT("\(LTData(row.name))停用了，数据都留着。要用时点「开启」。"), why == nil)
             self.load()
         }
     }
@@ -277,7 +277,7 @@ final class AppsModel: ObservableObject {
     func rollback(_ row: Row) {
         guard let c = previous[row.id] else { return }
         phase = .updating(row.id)
-        progress = "正在回到上一版本 \(c["previous"] as? String ?? "")…"
+        progress = LT("正在回到上一版本 \(c["previous"] as? String ?? "")…")
         AccessoryRollback.run(c) { title, _, ok in
             self.phase = .done(title, ok)
             self.load()
@@ -287,13 +287,13 @@ final class AppsModel: ObservableObject {
     /// 输入法在系统的输入法菜单里变灰、切不过去时（luoke-ime#18）：重启输入法进程就好，和换版以后拉起新包一样
     func restartInputMethod(_ row: Row) {
         phase = .updating(row.id)
-        progress = "正在重新启动\(row.name)…"
+        progress = LT("正在重新启动\(LTData(row.name))…")
         DispatchQueue.global().async {
             let r = Result { try HubModel.shared.client.request("POST", "/accessories/restart", body: ["accessory": row.id], timeout: 30) }
             DispatchQueue.main.async {
                 switch r {
-                case .success: self.phase = .done("\(row.name)已重新启动", true)
-                case .failure(let e): self.phase = .done("\(row.name)没能重新启动：\((e as? HubError)?.message ?? "\(e)")", false)
+                case .success: self.phase = .done(LT("\(LTData(row.name))已重新启动"), true)
+                case .failure(let e): self.phase = .done(LT("\(LTData(row.name))没能重新启动：\(LTData((e as? HubError)?.message ?? "\(e)"))"), false)
                 }
             }
         }
@@ -306,12 +306,12 @@ final class AppsModel: ObservableObject {
         shown = row.id               // 装的时候看着它的详情：一步步走到哪了（对照稿）
         phase = .updating(row.id)
         fraction = nil
-        progress = "正在准备…"
+        progress = LT("正在准备…")
         DispatchQueue.global().async {
             let (ok, why) = AppInstall.install(row.id) { text, f in DispatchQueue.main.async { self.progress = text; self.fraction = f } }
             DispatchQueue.main.async {
                 self.imeAdded = ok && row.type == "input-method"
-                self.phase = .done(ok ? AppInstall.doneText(row.id, name: row.name) : "\(row.name)没装上" + (why.isEmpty ? "" : "：\(why)") + "。可以再点「安装」重试。", ok)
+                self.phase = .done(ok ? AppInstall.doneText(row.id, name: row.name) : LT("\(LTData(row.name))没装上") + (why.isEmpty ? "" : LT("：") + LTData(why)) + LT("。可以再点「安装」重试。"), ok)
                 self.load()
             }
         }
@@ -784,23 +784,23 @@ enum AppInstall {
 
     static func doneText(_ id: String, name: String) -> String {
         let ime = Accessories.installed().first(where: { $0.accessory == id })?.type == "input-method"
-        return ime ? "\(name)装好了。" + imeHint : "\(name)装好了，已经打开。"
+        return ime ? LT("\(LTData(name))装好了。") + imeHint : LT("\(LTData(name))装好了，已经打开。")
     }
-    private static let imeHint = "到 系统设置 → 键盘 → 输入法 里点「+」，添加「螺壳」。"
+    private static var imeHint: String { LT("到 系统设置 → 键盘 → 输入法 里点「+」，添加「螺壳」。") }
 
 
     /// POST /downloads，看 /status 的进度直到都完成。返回（成没成，失败原因）
     static func download(_ names: [String], progress: @escaping (String, Double?) -> Void) -> (Bool, String) {
         let client = HubModel.shared.client
         do { _ = try client.request("POST", "/downloads", body: ["names": names]) }
-        catch { return (false, (error as? HubError)?.message ?? "螺壳没接下载请求") }
+        catch { return (false, (error as? HubError)?.message ?? LT("螺壳没接下载请求")) }
         var misses = 0
         while true {
             Thread.sleep(forTimeInterval: 1)
             guard let (_, st) = try? client.request("GET", "/status"), let dl = st["downloads"] as? [String: [String: Any]],
                   names.allSatisfy({ dl[$0] != nil }) else {
                 misses += 1
-                if misses >= 30 { return (false, "螺壳 30 秒没响应") }   // 螺壳退出或重启了：别一直停在「正在下载」
+                if misses >= 30 { return (false, LT("螺壳 30 秒没响应")) }   // 螺壳退出或重启了：别一直停在「正在下载」
                 continue
             }
             misses = 0
@@ -808,7 +808,7 @@ enum AppInstall {
             if names.allSatisfy({ dl[$0]?["state"] as? String == "done" }) { return (true, "") }
             let done = names.reduce(0.0) { $0 + ((dl[$1]?["done"] as? NSNumber)?.doubleValue ?? 0) }
             let total = names.reduce(0.0) { $0 + ((dl[$1]?["total"] as? NSNumber)?.doubleValue ?? 0) }
-            progress(total > 0 ? "正在下载 \(Int(done / total * 100))%（\(Diagnostics.humanSize(Int64(done))) / \(Diagnostics.humanSize(Int64(total)))）" : "正在下载…", total > 0 ? done / total : nil)
+            progress(total > 0 ? LT("正在下载 \(Int(done / total * 100))%（\(Diagnostics.humanSize(Int64(done))) / \(Diagnostics.humanSize(Int64(total)))）") : LT("正在下载…"), total > 0 ? done / total : nil)
         }
     }
 }

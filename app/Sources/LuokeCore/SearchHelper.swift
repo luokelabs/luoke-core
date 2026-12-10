@@ -192,7 +192,7 @@ enum SearchHelper: BundledApp {
 
     /// 把要到权限的地方写进搜索的设置（它自己的 settings 命令，检查和 agent 改设置时一样）。程序还没起时调。返回失败的原因
     static func choose(folders: [String], remove: [String], photos: Bool?) -> String? {
-        guard mayRun else { return "这个构建不开启螺壳搜索" }      // 它的程序只认真实的数据目录，这里不能写
+        guard mayRun else { return LT("这个构建不开启螺壳搜索") }      // 它的程序只认真实的数据目录，这里不能写
         let args = ["settings"] + folders.flatMap { ["--add-folder", $0] } + remove.flatMap { ["--remove-folder", $0] }
             + (photos.map { ["--photos", $0 ? "on" : "off"] } ?? [])
         do {

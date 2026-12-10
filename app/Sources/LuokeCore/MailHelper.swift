@@ -159,7 +159,8 @@ enum MailHelper: BundledApp {
         case "not-starting":                     // 它弹着框说明原因，用户再看到「没有打开，请稍后再试」就是误导
             opening = false
         case "notify":
-            post(title: m["title"] as? String ?? "", subtitle: m["subtitle"] as? String ?? "", body: m["body"] as? String ?? "") { answer(["result": $0]) }
+            let said = ToolWords.mailNotification(title: m["title"] as? String ?? "", subtitle: m["subtitle"] as? String ?? "", body: m["body"] as? String ?? "")
+            post(title: said.title, subtitle: said.subtitle, body: said.body) { answer(["result": $0]) }
         case "notify-status":
             UNUserNotificationCenter.current().getNotificationSettings { s in
                 answer(["authorization": authorization(s.authorizationStatus), "alert": alert(s.alertSetting)])

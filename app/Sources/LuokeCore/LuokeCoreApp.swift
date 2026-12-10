@@ -43,7 +43,7 @@ enum LuokeScenes {
         Settings { EmptyView() }
             .commands {
                 CommandGroup(replacing: .appSettings) {
-                    Button("设置") { SettingsWindow.show() }.keyboardShortcut(",", modifiers: .command)
+                    Button(LT("设置")) { SettingsWindow.show() }.keyboardShortcut(",", modifiers: .command)
                 }
                 MainWindowCommands()      // 主窗口的「前往」、收起侧栏（这一份没带主窗口时是空的）
             }
@@ -142,8 +142,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             // 别的副本（旧版、构建目录里的）：只说明一声就退，不起主控进程
             // 一个窗口的例外：这一份不是装好的螺壳，不开主窗口，这时只有这一个框
             let a = NSAlert()
-            a.messageText = "这不是装好的螺壳"
-            a.informativeText = "请打开「应用程序」文件夹里的「\(AppInfo.appName)」。"
+            a.messageText = LT("这不是装好的螺壳")
+            a.informativeText = LT("请打开「应用程序」文件夹里的「\(AppInfo.appName)」。")
             a.runModal()
             NSApp.terminate(nil)
             return
@@ -179,6 +179,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     private func continueLaunch(byUser: Bool) {
         launched = true
         MenuBar.shared.install()
+        SystemMenus.start()
         Installer.retireStrayCopies()         // 两处各有一份（老用户又拖了一份进 /Applications）：另一份挪进 previous.noindex（ADR 0012）
         // 上一次换包的结果（ADR 0012）：没成的话现在跑的是脚本放回的旧版，"刚升级"的标记作废，照实说一声
         if let r = Swap.takeResult(), !r.ok {
@@ -189,8 +190,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 let a = NSAlert()
                 a.messageText = UpgradeNotDone.title
                 a.informativeText = text
-                a.addButton(withTitle: askSettings ? "打开系统设置" : "好")
-                if askSettings { a.addButton(withTitle: "以后再说") }
+                a.addButton(withTitle: askSettings ? LT("打开系统设置") : LT("好"))
+                if askSettings { a.addButton(withTitle: LT("以后再说")) }
                 DispatchQueue.main.async {
                     if a.runModal() == .alertFirstButtonReturn, askSettings { InstallerProgress.openAppManagement() }
                 }
@@ -320,7 +321,7 @@ final class HubModel: ObservableObject {
         startedAt = Date()
         let problem = CodeSigning.bundleProblem      // 它们带着螺壳的权限：包不对就都不起。检查更新还要留着
         if let problem {
-            hubError = "\(problem)，请重新安装螺壳。"
+            hubError = LT("\(LTData(problem))，请重新安装螺壳。")
             startFailed = true
         } else {
             do {
@@ -328,7 +329,7 @@ final class HubModel: ObservableObject {
                 hubError = nil
                 startFailed = false
             } catch {
-                hubError = "螺壳进程起不来：\(error.localizedDescription)"
+                hubError = LT("螺壳进程起不来：\(error.localizedDescription)")
                 startFailed = true
             }
         }
@@ -350,6 +351,7 @@ final class HubModel: ObservableObject {
         UILanguage.watch { [weak self] _ in
             MailHelper.languageChanged()
             MenuBar.shared.languageChanged()
+            SystemMenus.languageChanged()
             MainWindow.languageChanged()
             self?.refresh()
         }

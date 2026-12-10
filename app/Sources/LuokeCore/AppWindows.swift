@@ -233,7 +233,7 @@ struct ReleaseNotesView: View {
     @State private var notes: String?
     @Environment(\.lkHost) private var host
 
-    static func title(_ tag: String) -> String { "螺壳已升级到 \(tag)" }
+    static func title(_ tag: String) -> String { LT("螺壳已升级到 \(tag)") }
 
     var body: some View {
         LKPage {
@@ -247,14 +247,14 @@ struct ReleaseNotesView: View {
                 .padding(.bottom, 16)
             }
             if let n = notes {
-                if n.isEmpty { LKNote(icon: "wifi-off", text: "这一版的更新说明没取到（连不上发布页）。可以稍后在菜单的「检查更新」里再看。") }
+                if n.isEmpty { LKNote(icon: "wifi-off", text: LT("这一版的更新说明没取到（连不上发布页）。可以稍后在菜单的「检查更新」里再看。")) }
                 else { LKReleaseNotes(text: n) }
             } else {
                 ProgressView().controlSize(.small)
             }
         } footer: {
             Spacer()
-            Button("完成") { ReleaseNotesWindow.close() }.buttonStyle(LKPrimaryButton())
+            Button(LT("完成")) { ReleaseNotesWindow.close() }.buttonStyle(LKPrimaryButton())
         }
         .lkWindowSize(width: 480, height: 420)
         .onAppear {
