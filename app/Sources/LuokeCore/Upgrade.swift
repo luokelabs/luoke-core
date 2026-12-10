@@ -10,9 +10,10 @@ import SwiftUI
 
 /// 升级的五步：前两步在检查更新窗口里，第三步在安装器里，后两步在新版里
 enum UpgradeSteps {
-    static let names = ["下载安装包", "核对签名和公证", "换成新版螺壳", "补齐推理引擎和模型", "本机试跑"]
+    // 每次用时查表（不能是 static let：第一次用时的语言会一直留着）
+    static var names: [String] { [LT("下载安装包"), LT("核对签名和公证"), LT("换成新版螺壳"), LT("补齐推理引擎和模型"), LT("本机试跑")] }
     /// 哪一步没成，卡片标题都是这一句；按钮都是「先用着」「重试」（10-23）
-    static let failedTitle = "升级未完成"
+    static var failedTitle: String { LT("升级未完成") }
 }
 
 /// 升级卡片（检查更新窗口也是它）：560×460，图标 + 标题和底栏不动，中间的正文（进度和步骤，或更新说明）放不下就滚。
@@ -105,7 +106,7 @@ struct UpgradeProgress: View {
                 }
             }
             if failed != nil && diagnose {
-                LKNote(icon: "triangle-alert", text: "重试还不行，就在「设置 › 关于」里导出诊断信息发给我们。", kind: .danger)
+                LKNote(icon: "triangle-alert", text: LT("重试还不行，就在「设置 › 关于」里导出诊断信息发给我们。"), kind: .danger)
                     .padding(.top, 16)
             }
         }
@@ -121,7 +122,7 @@ final class UpgradeFlow: ObservableObject {
     let to: String
     private let then: String?                                  // 升级完要接着装的应用（安装器预选的）
     @Published var step = 3                                    // UpgradeSteps 里的第几步
-    @Published var line = "正在看还要补什么…"
+    @Published var line = LT("正在看还要补什么…")
     @Published var fraction: Double?
     @Published var failure: Failure?
     @Published var done = false
@@ -149,7 +150,7 @@ final class UpgradeFlow: ObservableObject {
 
     private func label(_ name: String) -> String {
         guard let r = model.planLabels[name] else { return name }
-        return r.name == "推理引擎" ? "推理引擎" : r.name + " " + r.detail
+        return r.name == LT("推理引擎") ? r.name : r.name + " " + r.detail      // 计划里的名字已经按界面语言写
     }
 
     /// 每秒看一次：还在下载就写下载到哪一项；下完了看主控的试跑结果
@@ -161,7 +162,7 @@ final class UpgradeFlow: ObservableObject {
             if let n = model.planNames.first(where: { (dl[$0]?["state"] as? String) != "done" }) {
                 let d = dl[n] ?? [:]
                 let got = (d["done"] as? NSNumber)?.doubleValue ?? 0, total = (d["total"] as? NSNumber)?.doubleValue ?? 0
-                line = "正在更新\(label(n))"
+                line = LT("正在更新\(label(n))")
                 fraction = total > 0 ? got / total : nil
             }
             return
@@ -169,20 +170,20 @@ final class UpgradeFlow: ObservableObject {
         guard model.step == .smoke else { return }
         if !model.failed.isEmpty {
             let why = model.failed.count == 1 ? (model.failedReasons[model.failed[0]] ?? "") : ""
-            fail(Failure(step: 3, title: UpgradeSteps.failedTitle, detail: model.failed.map(label).joined(separator: "、") + " 没更新上" + (why.isEmpty ? "" : "：" + why.trimmingCharacters(in: CharacterSet(charactersIn: "。"))) + "。没更新上的还是原来的，照常能用。", retry: .downloads))
+            fail(Failure(step: 3, title: UpgradeSteps.failedTitle, detail: model.failed.map(label).joined(separator: LT("、")) + LT(" 没更新上") + (why.isEmpty ? "" : LT("：") + why.trimmingCharacters(in: CharacterSet(charactersIn: "。"))) + LT("。没更新上的还是原来的，照常能用。"), retry: .downloads))
             return
         }
         step = 4
         fraction = nil
         let hub = HubModel.shared
         guard let st = hub.status else {
-            if hub.hubDown { fail(Failure(step: 4, title: UpgradeSteps.failedTitle, detail: "新版螺壳没能启动起来。", retry: .hub)) }
+            if hub.hubDown { fail(Failure(step: 4, title: UpgradeSteps.failedTitle, detail: LT("新版螺壳没能启动起来。"), retry: .hub)) }
             return
         }
-        if st.base == nil && st.engineReady { fail(Failure(step: 3, title: UpgradeSteps.failedTitle, detail: "推理引擎起来了，但没找到这一档的底座模型。", retry: .downloads)); return }
-        if st.smokeOK == false { fail(Failure(step: 4, title: UpgradeSteps.failedTitle, detail: "东西都换好了，但模型没能在这台 Mac 上跑起来。", retry: .smoke)); return }
+        if st.base == nil && st.engineReady { fail(Failure(step: 3, title: UpgradeSteps.failedTitle, detail: LT("推理引擎起来了，但没找到这一档的底座模型。"), retry: .downloads)); return }
+        if st.smokeOK == false { fail(Failure(step: 4, title: UpgradeSteps.failedTitle, detail: LT("东西都换好了，但模型没能在这台 Mac 上跑起来。"), retry: .smoke)); return }
         if st.smokeOK == true || st.smokeDeferred { finish(); return }
-        line = st.phase == "starting" ? "正在加载模型…" : "正在本机试跑一次…"
+        line = st.phase == "starting" ? LT("正在加载模型…") : LT("正在本机试跑一次…")
     }
 
     private func fail(_ f: Failure) {
@@ -213,8 +214,8 @@ final class UpgradeFlow: ObservableObject {
         switch f.retry {
         case .downloads: failure = nil; model.retryFailed()
         // 主控接下、换上新状态以后才撤掉失败：不然下一秒还按旧快照里的「没通过」又判失败
-        case .smoke: line = "正在重新试跑…"; model.rerunSmoke { self.failure = nil }
-        case .hub: failure = nil; line = "正在重新启动螺壳…"; HubModel.shared.startHub()
+        case .smoke: line = LT("正在重新试跑…"); model.rerunSmoke { self.failure = nil }
+        case .hub: failure = nil; line = LT("正在重新启动螺壳…"); HubModel.shared.startHub()
         }
     }
 
@@ -235,22 +236,22 @@ struct UpgradeView: View {
 
     var body: some View {
         if f.done {
-            UpgradeCard(title: "已升级到 \(f.to)") {
+            UpgradeCard(title: LT("已升级到 \(f.to)")) {
                 if notes.releaseNotes.isEmpty {
-                    Text("这一版的更新说明没取到，可以在发布页看。").font(.system(size: 14)).foregroundStyle(Color.lkMuted)
+                    Text(LT("这一版的更新说明没取到，可以在发布页看。")).font(.system(size: 14)).foregroundStyle(Color.lkMuted)
                 } else {
                     LKReleaseNotes(text: Updater.userNotes(notes.releaseNotes))
                 }
                 if !f.appsWithUpdates.isEmpty {
-                    LKNote(icon: "circle-arrow-up", text: f.appsWithUpdates.joined(separator: "、") + " 有新版本，在「应用」里升级。", kind: .warning).padding(.top, 12)
+                    LKNote(icon: "circle-arrow-up", text: f.appsWithUpdates.map { LT(LTText(stringLiteral: $0)) }.joined(separator: LT("、")) + LT(" 有新版本，在「应用」里升级。"), kind: .warning).padding(.top, 12)
                 }
             } footer: {
                 Spacer()
                 if f.appsWithUpdates.isEmpty {
-                    Button("完成") { f.close() }.buttonStyle(LKPrimaryButton()).keyboardShortcut(.defaultAction)
+                    Button(LT("完成")) { f.close() }.buttonStyle(LKPrimaryButton()).keyboardShortcut(.defaultAction)
                 } else {   // 10-24：完成页说了「在「应用」里升级」却没按钮，要回菜单找
-                    Button("完成") { f.close() }.buttonStyle(LKSecondaryButton(ghost: true))
-                    Button("去升级应用") { f.close(going: true); AppsWindow.show() }.buttonStyle(LKPrimaryButton()).keyboardShortcut(.defaultAction)
+                    Button(LT("完成")) { f.close() }.buttonStyle(LKSecondaryButton(ghost: true))
+                    Button(LT("去升级应用")) { f.close(going: true); AppsWindow.show() }.buttonStyle(LKPrimaryButton()).keyboardShortcut(.defaultAction)
                 }
             }
         } else if let e = f.failure {
@@ -258,15 +259,15 @@ struct UpgradeView: View {
                 UpgradeProgress(current: e.step, failed: e.detail)
             } footer: {
                 Spacer()
-                Button("先用着") { f.later() }.buttonStyle(LKSecondaryButton(ghost: true))
-                Button { f.retry() } label: { LKLabel("重试", icon: "rotate-cw") }.buttonStyle(LKPrimaryButton()).keyboardShortcut(.defaultAction)
+                Button(LT("先用着")) { f.later() }.buttonStyle(LKSecondaryButton(ghost: true))
+                Button { f.retry() } label: { LKLabel(LT("重试"), icon: "rotate-cw") }.buttonStyle(LKPrimaryButton()).keyboardShortcut(.defaultAction)
             }
         } else {
-            UpgradeCard(title: "正在升级到 \(f.to)") {
+            UpgradeCard(title: LT("正在升级到 \(f.to)")) {
                 UpgradeProgress(current: f.step, line: f.line, fraction: f.fraction)
             } footer: {
                 Spacer()
-                Button("升级中") {}.buttonStyle(LKPrimaryButton()).disabled(true)
+                Button(LT("升级中")) {}.buttonStyle(LKPrimaryButton()).disabled(true)
             }
         }
     }
@@ -286,13 +287,13 @@ enum UpgradeWindow {
         if MainWindow.showing(hostID) { MainWindow.show(); return }
         if let w = window, w.isVisible { Uninstall.bringFront(w); return }
         let f = UpgradeFlow(from: from, to: to, then: then)
-        if MainWindow.present(hostID, title: "检查更新", style: .takeover, lockClose: true, { UpgradeView(f: f) }) != .noWindow {   // 整窗不会是 busy
+        if MainWindow.present(hostID, title: LT("检查更新"), style: .takeover, lockClose: true, { UpgradeView(f: f) }) != .noWindow {   // 整窗不会是 busy
             flow = f
             f.start()
             return
         }
         let w = NSWindow(contentViewController: NSHostingController(rootView: UpgradeView(f: f)))
-        w.title = "检查更新"
+        w.title = LT("检查更新")
         w.styleMask = [.titled]
         w.setContentSize(NSSize(width: 560, height: 460))
         w.center()
@@ -313,7 +314,7 @@ enum UpgradeWindow {
 
 /// 上一次换包没成（新版起来时发现跑的还是旧版，Swap.takeResult）：带主窗口时是盖在主窗口上的一张卡片，不弹框（11-10：只有一个窗口）
 enum UpgradeNotDone {
-    static let title = "升级没完成"
+    static var title: String { LT("升级没完成") }
     static let hostID = "upgrade-not-done"
 
     /// 换包脚本里 mv 报 Operation not permitted：macOS 的「App 管理」挡住了替换已装的螺壳
@@ -322,9 +323,9 @@ enum UpgradeNotDone {
     /// 换包脚本写下的原因 → 卡片上的话；askSettings：是「App 管理」挡住的，给按钮直接打开那一页设置
     static func message(_ why: String) -> (text: String, askSettings: Bool) {
         if blockedByAppManagement(why) {
-            return ("macOS 的「App 管理」权限挡住了这次替换。到 系统设置 → 隐私与安全性 → App 管理 里打开「\(AppInfo.appName)」，再检查一次更新。原来的螺壳照常能用。", true)
+            return (LT("macOS 的「App 管理」权限挡住了这次替换。到 系统设置 → 隐私与安全性 → App 管理 里打开「\(AppInfo.appName)」，再检查一次更新。原来的螺壳照常能用。"), true)
         }
-        return (why + "。原来的螺壳照常能用。", false)
+        return (why + LT("。原来的螺壳照常能用。"), false)
     }
 
     /// 画进了主窗口答 true；这一份没带主窗口答 false，调用方照旧弹框。
@@ -347,17 +348,17 @@ struct UpgradeNotDoneView: View {
                 Spacer()
                 // 主窗口只是为这张卡片开的（用户没自己打开螺壳）：跟着关
                 if askSettings {
-                    Button("以后再说") { MainWindow.endSetup(UpgradeNotDone.hostID, keepOpen: false) }
+                    Button(LT("以后再说")) { MainWindow.endSetup(UpgradeNotDone.hostID, keepOpen: false) }
                         .buttonStyle(LKSecondaryButton(ghost: true))
                     if openedSettings {
-                        Button("检查更新") { MainWindow.endSetup(UpgradeNotDone.hostID, keepOpen: true); Updater.show() }
+                        Button(LT("检查更新")) { MainWindow.endSetup(UpgradeNotDone.hostID, keepOpen: true); Updater.show() }
                             .buttonStyle(LKPrimaryButton()).keyboardShortcut(.defaultAction)
                     } else {
-                        Button("打开系统设置") { InstallerProgress.openAppManagement(); openedSettings = true }
+                        Button(LT("打开系统设置")) { InstallerProgress.openAppManagement(); openedSettings = true }
                             .buttonStyle(LKPrimaryButton()).keyboardShortcut(.defaultAction)
                     }
                 } else {
-                    Button("好") { MainWindow.endSetup(UpgradeNotDone.hostID, keepOpen: false) }
+                    Button(LT("好")) { MainWindow.endSetup(UpgradeNotDone.hostID, keepOpen: false) }
                         .buttonStyle(LKPrimaryButton()).keyboardShortcut(.defaultAction)
                 }
             }

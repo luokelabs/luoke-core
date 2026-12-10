@@ -33,7 +33,7 @@ enum Uninstall {
         // 从「应用」或「设置」点进来：已经选好了，直接到确认（同一时间只一个窗口）
         let chosen = preselect.map { p in p == UninstallModel.all || m.items.contains(where: { $0.accessory == p }) } ?? false
         if chosen, let p = preselect { m.chosen = p; m.back = back }
-        switch MainWindow.present(hostID, title: "卸载", style: .page, canLeave: { m.step != .working }, { UninstallView(m: m) }) {
+        switch MainWindow.present(hostID, title: LT("卸载"), style: .page, canLeave: { m.step != .working }, { UninstallView(m: m) }) {
         case .busy: return          // 别的页正忙着（正在删数据）：没开，主窗口停在那一页
         case .shown:
             model = m
@@ -45,7 +45,7 @@ enum Uninstall {
         if chosen { m.prepare() }
         let host = NSHostingController(rootView: UninstallView(m: m))
         let w = NSWindow(contentViewController: host)
-        w.title = "卸载"
+        w.title = LT("卸载")
         w.styleMask = [.titled, .closable]
         w.setContentSize(NSSize(width: 560, height: 460))      // 和「应用」窗口一样大：从那里点卸载，换过来不跳
         w.center()
@@ -165,7 +165,7 @@ final class UninstallModel: ObservableObject {
     static func rejectedPlan(_ m: Accessories.Manifest, hubAnswer o: [String: Any]?) -> Plan {
         let mine = m.app.resolvingSymlinksInPath().path
         let viaHub = (o?["app"] as? String).map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path == mine } ?? false
-        return Plan(accessory: m.accessory, name: m.name, type: m.type, bundleID: m.bundleID, app: m.app.path, data: [],
+        return Plan(accessory: m.accessory, name: LT(LTText(stringLiteral: m.name)), type: m.type, bundleID: m.bundleID, app: m.app.path, data: [],
                     forgetRecords: -1, forgetNotes: -1, memoryNeededBy: [], rejected: true, local: !viaHub)
     }
     static let all = "*"
@@ -219,7 +219,7 @@ final class UninstallModel: ObservableObject {
                     }
                     let (_, o) = try HubModel.shared.client.request("POST", "/uninstall", body: ["accessory": m.accessory, "dry_run": true], timeout: 150)
                     let f = o["forget"] as? [String: Any]
-                    plans.append(Plan(accessory: m.accessory, name: o["name"] as? String ?? m.name, type: o["type"] as? String ?? m.type,
+                    plans.append(Plan(accessory: m.accessory, name: LT(LTText(stringLiteral: o["name"] as? String ?? m.name)), type: o["type"] as? String ?? m.type,
                                       bundleID: m.bundleID, app: m.bundled ? "" : o["app"] as? String ?? m.app.path, data: o["data"] as? [String] ?? [],
                                       forgetRecords: f?["records"] as? Int ?? -1, forgetNotes: f?["notes"] as? Int ?? -1,
                                       memoryNeededBy: o["memory_needed_by"] as? [String] ?? []))
@@ -249,7 +249,7 @@ final class UninstallModel: ObservableObject {
                 if p.rejected {
                     let r = UninstallModel.removeRejected(p)
                     removed += r.removed
-                    errors += r.errors.map { p.name + "：" + $0 }
+                    errors += r.errors.map { p.name + LT("：") + $0 }
                     continue
                 }
                 Uninstall.terminate(bundleID: p.bundleID, markNoRestart: false)
@@ -259,16 +259,16 @@ final class UninstallModel: ObservableObject {
                     let (_, o) = try HubModel.shared.client.request("POST", "/uninstall",
                                                                      body: ["accessory": p.accessory, "data": data, "forget": forget && p.canForget], timeout: 300)
                     removed += o["removed"] as? [String] ?? []
-                    errors += (o["errors"] as? [String] ?? []).map { p.name + "：" + $0 }
+                    errors += (o["errors"] as? [String] ?? []).map { p.name + LT("：") + $0 }
                 } catch {
-                    errors.append(p.name + "：" + ((error as? HubError)?.message ?? error.localizedDescription))
+                    errors.append(p.name + LT("：") + ((error as? HubError)?.message ?? error.localizedDescription))
                     if let inBody { DispatchQueue.main.async { inBody.start() } }    // 没记下停用：不起来就再没有入口了
                 }
             }
             for p in plans where p.type == "input-method" && !p.rejected {
                 // 删完再核一次：同意列表里还有它，就照实说要去系统设置里移除（不只说"卸载完成"）
                 if Uninstall.inputSourceEnabled(bundleID: p.bundleID) {
-                    errors.append("\(p.name)：系统的输入源列表里还有它。请到「系统设置 → 键盘 → 文字输入 → 输入法 → 编辑…」里移除「螺壳」。")
+                    errors.append(LT("\(p.name)：系统的输入源列表里还有它。请到「系统设置 → 键盘 → 文字输入 → 输入法 → 编辑…」里移除「螺壳」。"))
                 }
                 // 输入法自己的临时目录和单实例锁（luoke-ime 的 uninstall.sh 也删这两样）
                 let tmp = URL(fileURLWithPath: NSTemporaryDirectory())
@@ -277,7 +277,7 @@ final class UninstallModel: ObservableObject {
                     if FileManager.default.fileExists(atPath: u.path), (try? FileManager.default.removeItem(at: u)) != nil { removed.append(u.path) }
                 }
             }
-            var text = "卸载完成。"
+            var text = LT("卸载完成。")
             if all && errors.isEmpty {
                 text = self.finishAll(removed: &removed, errors: &errors)
             }
@@ -302,7 +302,7 @@ final class UninstallModel: ObservableObject {
                 return ([], [(error as? HubError)?.message ?? error.localizedDescription])
             }
         }
-        guard app.resolvingSymlinksInPath() != Bundle.main.bundleURL.resolvingSymlinksInPath() else { return ([], ["这是螺壳自己，不删"]) }
+        guard app.resolvingSymlinksInPath() != Bundle.main.bundleURL.resolvingSymlinksInPath() else { return ([], [LT("这是螺壳自己，不删")]) }
         do {
             try AppPlacement.trash(app)
             return ([app.path], [])
@@ -317,16 +317,16 @@ final class UninstallModel: ObservableObject {
         func short(_ p: String) -> String { p.hasPrefix(home + "/") ? "~" + p.dropFirst(home.count) : p }
         var out: [String] = []
         for p in plans {
-            if !deletedData { out += p.data.map { "\(short($0))：\(p.name) 的数据，重新安装后接着用" } }
-            if p.canForget && !forgot { out.append("记忆里 \(p.name) 写的 \(p.forgetRecords) 条记录、\(p.forgetNotes) 条理解") }
+            if !deletedData { out += p.data.map { LT("\(short($0))：\(p.name) 的数据，重新安装后接着用") } }
+            if p.canForget && !forgot { out.append(LT("记忆里 \(p.name) 写的 \(p.forgetRecords) 条记录、\(p.forgetNotes) 条理解")) }
         }
         if plans.contains(where: { $0.type == "input-method" && !$0.rejected }) {
             // luoke-ime#15：同一个登录会话里卸了再装，系统的输入法服务常常还绑着旧副本
-            out.append("以后要重装螺壳输入法：先清空废纸篓、注销并重新登录一次，更稳")
+            out.append(LT("以后要重装螺壳输入法：先清空废纸篓、注销并重新登录一次，更稳"))
         }
         if all || plans.contains(where: { $0.forgetRecords >= 0 }) {
             let lh = ProcessInfo.processInfo.environment["LUOKE_HOME"] ?? (home + "/.luoke")
-            out.append("\(short(lh))/mem.db：你的记忆，卸载从不删它" + (all ? "" : "；菜单「记忆」里能看、能删"))
+            out.append(LT("\(short(lh))/mem.db：你的记忆，卸载从不删它") + (all ? "" : LT("；菜单「记忆」里能看、能删")))
         }
         return out
     }
@@ -337,10 +337,10 @@ final class UninstallModel: ObservableObject {
         Memory.stopAll(hubApp: Bundle.main.bundleURL)      // 记忆界面服务在主控 .app 里跑：删之前请它退出
         let fm = FileManager.default
         if fm.fileExists(atPath: AppInfo.envDir.path) {
-            do { try fm.removeItem(at: AppInfo.envDir); removed.append(AppInfo.envDir.path) } catch { errors.append("环境目录：" + error.localizedDescription) }
+            do { try fm.removeItem(at: AppInfo.envDir); removed.append(AppInfo.envDir.path) } catch { errors.append(LT("环境目录：") + error.localizedDescription) }
         }
         if SMAppService.mainApp.status != .notRegistered {
-            do { try SMAppService.mainApp.unregister() } catch { errors.append("登录项：" + error.localizedDescription) }
+            do { try SMAppService.mainApp.unregister() } catch { errors.append(LT("登录项：") + error.localizedDescription) }
         }
         if let bid = Bundle.main.bundleIdentifier { UserDefaults.standard.removePersistentDomain(forName: bid) }
         if CommandLineTool.installed {                       // 命令行工具的链接（只删我们放的）
@@ -352,9 +352,9 @@ final class UninstallModel: ObservableObject {
         var trashError: String?
         AppPlacement.trash(me) { e in trashError = e?.localizedDescription; sem.signal() }
         _ = sem.wait(timeout: .now() + 20)
-        if let e = trashError { errors.append("螺壳：" + e); return "配件已卸载，但螺壳没能移到废纸篓，请手动删除。" }
+        if let e = trashError { errors.append(LT("螺壳：") + e); return LT("配件已卸载，但螺壳没能移到废纸篓，请手动删除。") }
         removed.append(me.path)
-        return "全部卸载完成：螺壳已移到废纸篓，3 秒后退出。记忆文件 ~/.luoke/mem.db 保留着，不需要可以自己删。"
+        return LT("全部卸载完成：螺壳已移到废纸篓，3 秒后退出。记忆文件 ~/.luoke/mem.db 保留着，不需要可以自己删。")
     }
 }
 
@@ -369,7 +369,7 @@ struct UninstallView: View {
             case .working:
                 VStack(spacing: 12) {
                     ProgressView().controlSize(.small)
-                    Text("正在卸载").font(.system(size: 14)).foregroundStyle(Color.lkMuted)
+                    Text(LT("正在卸载")).font(.system(size: 14)).foregroundStyle(Color.lkMuted)
                 }
                 .frame(maxWidth: .infinity).padding(.top, 140)
             case .done: done
@@ -384,14 +384,14 @@ struct UninstallView: View {
 
     private var pick: some View {
         VStack(alignment: .leading, spacing: 0) {
-            LKTitle(title: "要卸载哪个")
+            LKTitle(title: LT("要卸载哪个"))
             LKGroup {
                 ForEach(Array(m.items.enumerated()), id: \.offset) { i, it in
                     if i > 0 { Divider().overlay(Color.lkBorder) }
-                    choiceRow(id: it.accessory, title: it.name, detail: nil) { LKAppIcon(accessory: it.accessory) }
+                    choiceRow(id: it.accessory, title: LT(LTText(stringLiteral: it.name)), detail: nil) { LKAppIcon(accessory: it.accessory) }
                 }
                 if !m.items.isEmpty { Divider().overlay(Color.lkBorder) }
-                choiceRow(id: UninstallModel.all, title: "全部", detail: "所有应用、模型，以及螺壳本身") { LKAppIcon(accessory: "luoke-core") }
+                choiceRow(id: UninstallModel.all, title: LT("全部"), detail: LT("所有应用、模型，以及螺壳本身")) { LKAppIcon(accessory: "luoke-core") }
             }
             if let e = m.error { LKNote(icon: "triangle-alert", text: e, kind: .danger).padding(.top, 12) }
         }
@@ -419,14 +419,14 @@ struct UninstallView: View {
 
     private var confirm: some View {
         VStack(alignment: .leading, spacing: 0) {
-            LKTitle(title: m.isAll ? "卸载全部" : "卸载\(m.plans.first?.name ?? "")",
-                    sub: m.isAll ? "所有应用、模型和引擎都会删掉，记忆文件保留。" : nil)
+            LKTitle(title: m.isAll ? LT("卸载全部") : LT("卸载\(m.plans.first?.name ?? "")"),
+                    sub: m.isAll ? LT("所有应用、模型和引擎都会删掉，记忆文件保留。") : nil)
             // 放在最上面：「全部」的清单比窗口长，放底下要滚动才看得到，点了像没反应（11-02 16 GB 测试机）
             if let name = m.inputSourceBlocked {
                 // 文案与 luoke-ime 的添加引导一致（luoke-community 2026-10-16 核对）：列表里叫「螺壳」（英文系统「Luoke 螺壳」）
                 VStack(alignment: .leading, spacing: 8) {
-                    LKNote(icon: "keyboard", text: "「\(name)」的输入源还开着。请先在「系统设置 → 键盘 → 文字输入 → 输入法 → 编辑…」里移除「螺壳」，再点「卸载」。", kind: .warning)
-                    Button { Uninstall.openInputSettings() } label: { LKLabel("打开输入法设置", icon: "square-arrow-out-up-right") }
+                    LKNote(icon: "keyboard", text: LT("「\(name)」的输入源还开着。请先在「系统设置 → 键盘 → 文字输入 → 输入法 → 编辑…」里移除「螺壳」，再点「卸载」。"), kind: .warning)
+                    Button { Uninstall.openInputSettings() } label: { LKLabel(LT("打开输入法设置"), icon: "square-arrow-out-up-right") }
                         .buttonStyle(LKSecondaryButton())
                 }
                 .padding(.bottom, 12)
@@ -439,13 +439,13 @@ struct UninstallView: View {
                             Text(p.name).font(.system(size: 14, weight: .medium))
                         }
                         if p.app.isEmpty {
-                            Text("它在螺壳里，跟螺壳一起删。").font(.system(size: 12)).foregroundStyle(Color.lkMuted)
+                            Text(LT("它在螺壳里，跟螺壳一起删。")).font(.system(size: 12)).foregroundStyle(Color.lkMuted)
                         } else {
                             Text(p.app).font(.system(size: 12, design: .monospaced)).foregroundStyle(Color.lkMuted).textSelection(.enabled)
                         }
                         ForEach(p.data, id: \.self) { Text($0).font(.system(size: 12, design: .monospaced)).foregroundStyle(Color.lkMuted) }
                         if !p.memoryNeededBy.isEmpty {
-                            LKNote(icon: "triangle-alert", text: p.memoryNeededBy.joined(separator: "、") + "还在用记忆，记忆文件不动。", kind: .warning)
+                            LKNote(icon: "triangle-alert", text: p.memoryNeededBy.map { LT(LTText(stringLiteral: $0)) }.joined(separator: LT("、")) + LT("还在用记忆，记忆文件不动。"), kind: .warning)
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -457,14 +457,14 @@ struct UninstallView: View {
             if hasData || canForget {
                 LKGroup {
                     if hasData {
-                        LKSettingRow(icon: "folder", title: "同时删除数据") {
+                        LKSettingRow(icon: "folder", title: LT("同时删除数据")) {
                             Toggle("", isOn: $m.deleteData).toggleStyle(.switch).controlSize(.small).tint(.lkPrimary).labelsHidden()
                         }
                     }
                     if hasData && canForget { Divider().overlay(Color.lkBorder) }
                     if canForget {
                         // 顶层 ADR 0015 第 7 条（2026-10-16 晚定）：用户确认或否定过的理解都留着；条数照 forget-tool --dry-run 给的
-                        LKSettingRow(icon: "brain", title: "同时从记忆里忘掉它的 \(m.plans.reduce(0) { $0 + max($1.forgetRecords, 0) }) 条记录、\(m.plans.reduce(0) { $0 + max($1.forgetNotes, 0) }) 条理解") {
+                        LKSettingRow(icon: "brain", title: LT("同时从记忆里忘掉它的 \(m.plans.reduce(0) { $0 + max($1.forgetRecords, 0) }) 条记录、\(m.plans.reduce(0) { $0 + max($1.forgetNotes, 0) }) 条理解")) {
                             Toggle("", isOn: $m.forget).toggleStyle(.switch).controlSize(.small).tint(.lkPrimary).labelsHidden()
                         }
                     }
@@ -480,14 +480,14 @@ struct UninstallView: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 16) {
                 if let k = LKAsset.image("k-peek.webp") { Image(nsImage: k).resizable().scaledToFit().frame(width: 56, height: 56) }
-                LKTitle(title: m.errors.isEmpty ? "卸载好了" : "没有全部卸载", sub: m.doneText).padding(.bottom, -20)
+                LKTitle(title: m.errors.isEmpty ? LT("卸载好了") : LT("没有全部卸载"), sub: m.doneText).padding(.bottom, -20)
             }
             .padding(.bottom, 20)
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(m.removed, id: \.self) { r in
                     HStack(alignment: .top, spacing: 10) {
                         LKStateIcon(state: .done)
-                        Text("已删除 " + r).font(.system(size: 12, design: .monospaced)).foregroundStyle(Color.lkMuted).fixedSize(horizontal: false, vertical: true)
+                        Text(LT("已删除 ") + r).font(.system(size: 12, design: .monospaced)).foregroundStyle(Color.lkMuted).fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 ForEach(m.errors, id: \.self) { e in
@@ -498,7 +498,7 @@ struct UninstallView: View {
                 }
             }
             if !m.kept.isEmpty {
-                Text("还留着").font(.system(size: 14, weight: .semibold)).padding(.top, 20).padding(.bottom, 8)
+                Text(LT("还留着")).font(.system(size: 14, weight: .semibold)).padding(.top, 20).padding(.bottom, 8)
                 LKGroup {
                     ForEach(Array(m.kept.enumerated()), id: \.offset) { i, k in
                         if i > 0 { Divider().overlay(Color.lkBorder) }
@@ -516,21 +516,21 @@ struct UninstallView: View {
         switch m.step {
         case .pick:
             Spacer()
-            Button("取消") { Uninstall.close() }.buttonStyle(LKSecondaryButton(ghost: true))
-            Button("下一步") { m.prepare() }.buttonStyle(LKPrimaryButton()).keyboardShortcut(.defaultAction).disabled(m.chosen.isEmpty || m.busy)
+            Button(LT("取消")) { Uninstall.close() }.buttonStyle(LKSecondaryButton(ghost: true))
+            Button(LT("下一步")) { m.prepare() }.buttonStyle(LKPrimaryButton()).keyboardShortcut(.defaultAction).disabled(m.chosen.isEmpty || m.busy)
         case .confirm:
             if m.back != nil {
-                Button("取消") { m.leave() }.buttonStyle(LKSecondaryButton(ghost: true))
+                Button(LT("取消")) { m.leave() }.buttonStyle(LKSecondaryButton(ghost: true))
             } else {
-                Button("返回") { m.step = .pick }.buttonStyle(LKSecondaryButton(ghost: true))
+                Button(LT("返回")) { m.step = .pick }.buttonStyle(LKSecondaryButton(ghost: true))
             }
             Spacer()
-            Button(m.isAll ? "全部卸载" : "卸载") { m.run() }.buttonStyle(LKPrimaryButton(destructive: true))
+            Button(m.isAll ? LT("全部卸载") : LT("卸载")) { m.run() }.buttonStyle(LKPrimaryButton(destructive: true))
         case .working:
             Spacer()
         case .done:
             Spacer()
-            Button("完成") { m.leave() }.buttonStyle(LKPrimaryButton()).keyboardShortcut(.defaultAction)
+            Button(LT("完成")) { m.leave() }.buttonStyle(LKPrimaryButton()).keyboardShortcut(.defaultAction)
         }
     }
 

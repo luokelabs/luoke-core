@@ -32,7 +32,7 @@ enum Manifests {
                   let base = (assign[name] as? [String: Any])?["base"] as? String, !seen.contains(base) else { continue }
             seen.insert(base)
             let m = models[base] as? [String: Any] ?? [:]
-            out.append(TierChoice(tier: name, label: out.isEmpty ? "完整" : "省空间", base: m["dir"] as? String ?? base,
+            out.append(TierChoice(tier: name, label: out.isEmpty ? LT("完整") : LT("省空间"), base: m["dir"] as? String ?? base,
                                   sizeGB: (m["size_gb"] as? NSNumber)?.doubleValue ?? 0, note: evidenceNote(base: base, tier: name)))
         }
         return out
@@ -41,14 +41,14 @@ enum Manifests {
     /// 实测差距：配方 evidence 里这个底座在这一档上几个硬性任务的分数，一行（没有证据就空）
     static func evidenceNote(base: String, tier: String) -> String {
         guard let ev = recipe()?["evidence"] as? [[String: Any]] else { return "" }
-        let names = ["luoke-mail.triage": "邮件分拣", "luoke-mail.cleanup": "清理判断", "luoke-mem.typing": "记忆归纳"]
+        let names = ["luoke-mail.triage": LT("邮件分拣"), "luoke-mail.cleanup": LT("清理判断"), "luoke-mem.typing": LT("记忆归纳")]
         var parts: [String] = []
         for e in ev where (e["model"] as? String) == base && ((e["tiers"] as? [String]) ?? []).contains(tier) {
             guard let task = e["task"] as? String, let short = names[task], let c = e["conclusion"] as? String,
                   let r = c.range(of: #"\d+(\.\d+)?/\d+(\.\d+)?"#, options: .regularExpression), !parts.contains(where: { $0.hasPrefix(short) }) else { continue }
             parts.append("\(short) \(c[r])")
         }
-        return parts.joined(separator: "，")
+        return parts.joined(separator: LT("，"))
     }
 
     /// 主控设置里用户选的档（主控没起来时直接读文件；没选或不合法就 nil）
@@ -135,7 +135,7 @@ enum Manifests {
     static func engineVersion() -> String { ((recipe()?["engine"] as? [String: Any])?["version"] as? String) ?? "" }
     /// 引擎包是哪一种：配方引擎版本的前缀说（和主控 engine.py 的 PACKAGES 同一张表）→ 包名、给人看的名字、去掉前缀的版本
     static func enginePackage(_ v: String = engineVersion()) -> (app: String, name: String, version: String) {
-        if v.hasPrefix("luoke-engine-") { return ("LuokeEngine.app", "螺壳引擎", String(v.dropFirst(13))) }
+        if v.hasPrefix("luoke-engine-") { return ("LuokeEngine.app", LT("螺壳引擎"), String(v.dropFirst(13))) }
         return ("oMLX.app", "oMLX", v.hasPrefix("omlx-") ? String(v.dropFirst(5)) : v)
     }
     /// 打进螺壳.app 的螺壳引擎（Contents/Helpers/luoke-engine）和它的版本（build_app.sh 写进 Info.plist 的 LuokeEngineVersion）；没打进来是 nil
@@ -161,11 +161,11 @@ enum Manifests {
         if FileManager.default.fileExists(atPath: installed) { return nil }
         let want = pkg.version
         // 发布版只用清单里的引擎包，不用本机另装的 oMLX（和主控 hub.py 的 recipe_engine_app 同一规则，审查 2026-10-17）
-        if hasRelease && !AppInfo.isLab { return "引擎包还没装（要下载 \(Diagnostics.humanSize(itemSize("engine")))）" }
-        guard let app = (recipe()?["engine"] as? [String: Any])?["app"] as? String, !app.isEmpty else { return "配方没有指定引擎位置" }
+        if hasRelease && !AppInfo.isLab { return LT("引擎包还没装（要下载 \(Diagnostics.humanSize(itemSize("engine")))）") }
+        guard let app = (recipe()?["engine"] as? [String: Any])?["app"] as? String, !app.isEmpty else { return LT("配方没有指定引擎位置") }
         guard let info = NSDictionary(contentsOfFile: app + "/Contents/Info.plist"),
-              let have = info["CFBundleShortVersionString"] as? String else { return "没装引擎：\(app) 不存在（要 \(pkg.name) \(want)）" }
-        return have == want ? nil : "引擎版本不对：\(app) 是 \(have)，配方要 \(want)"
+              let have = info["CFBundleShortVersionString"] as? String else { return LT("没装引擎：\(app) 不存在（要 \(pkg.name) \(want)）") }
+        return have == want ? nil : LT("引擎版本不对：\(app) 是 \(have)，配方要 \(want)")
     }
 
     struct AccessoryItem {
@@ -261,8 +261,8 @@ enum Installer {
     /// 两处的「螺壳」都被别的应用占着（bundle id 不一样）：不覆盖、不认
     static var targetTaken: Bool { FileManager.default.fileExists(atPath: target.path) && !isOurs(target) }
     static var takenMessage: String {
-        "「应用程序」里已经有叫「\(AppInfo.appName)」的别的应用（\(AppPlacement.bundleID(target) ?? "认不出是什么")），螺壳没动它。" +
-        "把它改个名字或挪走，再试一次。"
+        LT("「应用程序」里已经有叫「\(AppInfo.appName)」的别的应用（\(AppPlacement.bundleID(target) ?? LT("认不出是什么"))），螺壳没动它。") +
+        LT("把它改个名字或挪走，再试一次。")
     }
     static var preselectFile: URL { AppInfo.envDir.appendingPathComponent("run/preselect.json") }
     static var upgradeFile: URL { AppInfo.envDir.appendingPathComponent("run/upgrade.json") }
@@ -393,9 +393,9 @@ enum Installer {
         if handedOffIntoTranslocation() {
             NSApp.activate()
             let a = NSAlert()
-            a.messageText = "请用访达把「\(AppInfo.appName)」拖进「应用程序」"
-            a.informativeText = "这一份螺壳还带着下载标记，系统不让它从「应用程序」里直接运行。在访达里把「\(AppInfo.appName)」拖进「应用程序」（替换原来那份），再从那里打开。"
-            a.addButton(withTitle: "好")
+            a.messageText = LT("请用访达把「\(AppInfo.appName)」拖进「应用程序」")
+            a.informativeText = LT("这一份螺壳还带着下载标记，系统不让它从「应用程序」里直接运行。在访达里把「\(AppInfo.appName)」拖进「应用程序」（替换原来那份），再从那里打开。")
+            a.addButton(withTitle: LT("好"))
             a.runModal()
             NSApp.terminate(nil)
             return
@@ -410,7 +410,7 @@ enum Installer {
                 // 换包要先等旧主控退出、再换新版，大约一分钟；这段时间旧主控已经没了、新主控还没起，之前屏幕上什么都没有
                 // （10-21 负责人：升级窗口没了、菜单栏也没图标，不知道发生了什么）。所以安装器显示升级卡片，活在后台线程里做
                 let from = releaseName(installedRel), to = releaseName(mineRel)
-                InstallerProgress.show(title: "正在升级到 \(to)", text: "螺壳会先退出，换好新版后自己重新打开，大约一分钟。你的数据和下载过的模型都不动。")
+                InstallerProgress.show(title: LT("正在升级到 \(to)"), text: LT("螺壳会先退出，换好新版后自己重新打开，大约一分钟。你的数据和下载过的模型都不动。"))
                 // 换包没成时卡片上的两个按钮：重试 = 再换一次；先用着 = 打开原来那份
                 InstallerProgress.model?.retry = { DispatchQueue.global().async { upgrade(from: from, to: to, preselect: pre) } }
                 InstallerProgress.model?.later = { handOff(to: installed ?? current) }
@@ -425,15 +425,15 @@ enum Installer {
         if isUndraggedLaunch {
             NSApp.activate()
             let a = NSAlert()
-            a.messageText = "先把「\(AppInfo.appName)」拖进「应用程序」"
-            a.informativeText = "在刚才打开的窗口里，把左边的「\(AppInfo.appName)」拖到右边的「应用程序」，再从「应用程序」里打开它。"
-            a.addButton(withTitle: "好")
-            a.addButton(withTitle: "帮我装进去")
+            a.messageText = LT("先把「\(AppInfo.appName)」拖进「应用程序」")
+            a.informativeText = LT("在刚才打开的窗口里，把左边的「\(AppInfo.appName)」拖到右边的「应用程序」，再从「应用程序」里打开它。")
+            a.addButton(withTitle: LT("好"))
+            a.addButton(withTitle: LT("帮我装进去"))
             if a.runModal() == .alertFirstButtonReturn { NSApp.terminate(nil); return }
         }
         if targetTaken {
             let a = NSAlert()
-            a.messageText = "装不进「应用程序」文件夹"
+            a.messageText = LT("装不进「应用程序」文件夹")
             a.informativeText = takenMessage
             a.runModal()
             NSApp.terminate(nil)
@@ -442,8 +442,8 @@ enum Installer {
         let dest = target      // 新装：/Applications 写得进去就放那里，不然放 ~/Applications（新装不为位置要授权）
         if !AppPlacement.copy(Bundle.main.bundleURL, to: dest, register: true) {
             let a = NSAlert()
-            a.messageText = "装不进「应用程序」文件夹"
-            a.informativeText = "把螺壳拷到 \(dest.deletingLastPathComponent().path) 失败了。可以把它拖进「应用程序」文件夹，再从那里打开。"
+            a.messageText = LT("装不进「应用程序」文件夹")
+            a.informativeText = LT("把螺壳拷到 \(dest.deletingLastPathComponent().path) 失败了。可以把它拖进「应用程序」文件夹，再从那里打开。")
             a.runModal()
             NSApp.terminate(nil)
             return
@@ -458,9 +458,9 @@ enum Installer {
     static func upgrade(from: String, to: String, preselect: String?) {
         let me = ProcessInfo.processInfo.processIdentifier
         let bid = Bundle.main.bundleIdentifier ?? "ai.luoke.core"
-        guard let current = installed else { DispatchQueue.main.async { fail("升级失败", "找不到已装的螺壳。") }; return }
+        guard let current = installed else { DispatchQueue.main.async { fail(LT("升级失败"), LT("找不到已装的螺壳。")) }; return }
         if targetTaken {      // 新名字被别的应用占着：先不动装着的那份
-            DispatchQueue.main.async { fail("升级失败", takenMessage + "已装的螺壳没动，照常能用。") }
+            DispatchQueue.main.async { fail(LT("升级失败"), takenMessage + LT("已装的螺壳没动，照常能用。")) }
             return
         }
         // 先在旁边（环境目录的 staging.noindex，不在「应用程序」里）拷好新版、核对签名，再动装着的那份（10-23 定：
@@ -469,14 +469,14 @@ enum Installer {
         guard AppPlacement.copy(Bundle.main.bundleURL, to: staged, register: false),
               shell("/usr/bin/codesign", ["--verify", "--deep", "--strict", staged.path]) == 0 else {
             try? FileManager.default.removeItem(at: staged)
-            DispatchQueue.main.async { fail("升级失败", "没能把新版准备好（拷贝或核对签名没过）。已装的螺壳没动，照常能用。") }
+            DispatchQueue.main.async { fail(LT("升级失败"), LT("没能把新版准备好（拷贝或核对签名没过）。已装的螺壳没动，照常能用。")) }
             return
         }
         writeUpgrade(from: from, to: to)
         if let why = Swap.start(current: current, staged: staged, target: target, waitPID: me, admin: needsAdmin) {
             try? FileManager.default.removeItem(at: upgradeFile)
             try? FileManager.default.removeItem(at: staged)
-            DispatchQueue.main.async { fail("升级失败", why) }
+            DispatchQueue.main.async { fail(LT("升级失败"), why) }
             return
         }
         if let p = preselect { writePreselect(p) }       // 脚本起来了才写：授权取消时旧主控不会取走它、在失败卡片后面装应用（10-25 核出）

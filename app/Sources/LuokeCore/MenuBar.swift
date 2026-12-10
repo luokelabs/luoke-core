@@ -26,12 +26,19 @@ final class MenuBar: NSObject, NSMenuDelegate {
         // 安全输入被别的程序占着（luoke-ime#18）：菜单里写明，鼠标停在图标上也看得到
         SecureInputWatch.shared.$holder.receive(on: RunLoop.main)
             .sink { [weak self] h in
-                self?.item?.button?.toolTip = h.map { LT("螺壳") + "\n" + SecureInput.hint(holder: $0) } ?? LT("螺壳")
+                self?.showToolTip(holder: h)
                 if self?.menuOpen == true { self?.rebuild() }
             }.store(in: &subs)
         SecureInputWatch.shared.start()
         statusChanged()
     }
+
+    private func showToolTip(holder: String?) {
+        item?.button?.toolTip = holder.map { LT("螺壳") + "\n" + SecureInput.hint(holder: $0) } ?? LT("螺壳")
+    }
+
+    /// 用户换了界面语言：菜单每次打开时现拼，只有图标的悬停提示是存着的
+    func languageChanged() { showToolTip(holder: SecureInputWatch.shared.holder) }
 
     /// 退出时先拿掉图标（之后还要等各进程收尾）
     func remove() {
@@ -139,7 +146,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
         }
         if Memory.bundled { add(action(LT("记忆")) { Memory.open() }) }
         for b in BundledApps.all where b.opens {       // 收进来的应用没有自己的图标，从这里打开
-            if let m = b.manifest, b.enabled { add(action(m.name) { b.open() }) }
+            if let m = b.manifest, b.enabled { add(action(LT(LTText(stringLiteral: m.name))) { b.open() }) }   // 清单里是中文名，查主窗口的表
         }
         if AppsWindow.updatable().isEmpty {
             add(action(LT("应用")) { AppsWindow.show() })

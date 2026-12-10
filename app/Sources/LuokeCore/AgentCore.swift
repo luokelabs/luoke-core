@@ -162,6 +162,14 @@ enum MainWindow {
         #endif
     }
 
+    /// 用户换了界面语言：本体给主窗口的字重新拼一遍，不等主控下一次报状态
+    static func languageChanged() {
+        #if canImport(LuokeWindow)
+        guard available else { return }
+        MainActor.assumeIsolated { AgentCore.shared.languageChanged() }
+        #endif
+    }
+
     /// 本体退出：停 agent 核心
     static func stop() {
         #if canImport(LuokeWindow)
@@ -531,6 +539,16 @@ final class AgentCore: NSObject, NSWindowDelegate, WindowHost {
         let stats = st.map { OutputStats(tasksToday: nil, tokensToday: $0.tokensToday, tokensTotal: $0.tokensTotal,
                                           since: RailTask.since($0.tokensSince)) }
         return (tasks, stats)
+    }
+
+    /// 界面语言换了：右边栏、左下角那一行、设置、应用管理里本体拼好的字都是照旧语言拼的
+    func languageChanged() {
+        let hub = HubModel.shared
+        showRail(hub.status)
+        showNotice(CoreNotice.top(status: hub.status, unreachable: hub.unreachable, updateFound: hub.updateFound != nil))
+        settingsCache = nil
+        model.hostSettingsChanged()
+        if model.page == .apps { apps.load() }      // 别的时候进那一页时会重新列
     }
 
     /// 左下角那一行（CoreNotice）交给主窗口；没变就不重画

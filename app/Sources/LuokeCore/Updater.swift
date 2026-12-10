@@ -72,10 +72,10 @@ enum Updater {
         case needsMacOS(tag: String, macOS: String)     // 最新一版要的系统比这台 Mac 新：不下载、不换包（换上以后系统拒开，螺壳没机会说明）
         var errorDescription: String? {
             switch self {
-            case .needsMacOS(let tag, let v): return "\(tag) 需要 macOS \(v) 或更新，这台 Mac 是 macOS \(Updater.thisMacOS)"
-            case .notFound(let s): return "服务器上找不到 \(s)（这个版本可能还没发布完，或者地址失效了）"
-            case .unreachable(let s): return "更新服务器没有答复（\(s.trimmingCharacters(in: CharacterSet(charactersIn: "。.")))）"
-            case .unverified(let s): return "下下来了但核对不过：\(s)。没有装，原来的螺壳不动"
+            case .needsMacOS(let tag, let v): return LT("\(tag) 需要 macOS \(v) 或更新，这台 Mac 是 macOS \(Updater.thisMacOS)")
+            case .notFound(let s): return LT("服务器上找不到 \(s)（这个版本可能还没发布完，或者地址失效了）")
+            case .unreachable(let s): return LT("更新服务器没有答复（\(s.trimmingCharacters(in: CharacterSet(charactersIn: "。.")))）")
+            case .unverified(let s): return LT("下下来了但核对不过：\(s)。没有装，原来的螺壳不动")
             case .other(let s), .keep(let s): return s
             }
         }
@@ -87,7 +87,7 @@ enum Updater {
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         req.setValue("luoke-core-updater", forHTTPHeaderField: "User-Agent")     // 只带取更新必需的：不带机器、版本以外的东西
         let sem = DispatchSemaphore(value: 0)
-        var out: Result<Data, Error> = .failure(Failure.other("没有答复"))
+        var out: Result<Data, Error> = .failure(Failure.other(LT("没有答复")))
         URLSession.shared.dataTask(with: req) { data, resp, err in
             if let err { out = .failure(Failure.unreachable(err.localizedDescription)) }
             else if let h = resp as? HTTPURLResponse, h.statusCode == 404 || h.statusCode == 410 { out = .failure(Failure.notFound(url.lastPathComponent)) }
@@ -105,7 +105,7 @@ enum Updater {
         var list: [[String: Any]] = []
         for page in 1...10 {
             let data = try get(URL(string: mirror ? mirrorAPI(page: page) : api(page: page))!, timeout: 15)
-            guard let raw = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { throw Failure.other("更新服务器的答复看不懂") }
+            guard let raw = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { throw Failure.other(LT("更新服务器的答复看不懂")) }
             let batch = mirror ? raw.map(fromMirror) : raw
             list += batch
             if (mirror ? testMirrorAPI : testAPI) != nil || batch.count < perPage || list.contains(where: { matches($0["tag_name"] as? String ?? "") }) { break }
@@ -143,7 +143,7 @@ enum Updater {
             if data == nil, !mirrored, hasMirror, let mu = mirrorFile(tag, "release.json") { data = try? get(mu); fromMirror = data != nil }
             // 最新一版的清单取不到或看不懂：报出来让用户稍后再试，不退到次新的一版（11-04：退了的话升完还得再升一次）
             guard let d = data else { throw failure ?? Failure.notFound("release.json") }
-            guard let m = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { throw Failure.other("\(tag) 的发布清单看不懂") }
+            guard let m = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { throw Failure.other(LT("\(tag) 的发布清单看不懂")) }
             if ((m["built_at"] as? NSNumber)?.doubleValue ?? 0) > myBuiltAt {
                 if let need = requiredMacOS(m), !Manifests.macOSSatisfies(need) { throw Failure.needsMacOS(tag: tag, macOS: need) }
                 return Found(tag: tag, page: r["html_url"] as? String ?? "https://github.com/\(repo)/releases/tag/\(tag)", manifest: m,
@@ -194,12 +194,12 @@ enum Updater {
         guard let hub = (f.manifest["items"] as? [String: Any])?["hub"] as? [String: Any],
               let file = (hub["files"] as? [[String: Any]])?.first, let name = file["path"] as? String,
               let sha = file["sha256"] as? String, let size = (file["size"] as? NSNumber)?.int64Value,
-              let bases = hub["urls"] as? [String], !bases.isEmpty else { throw Failure.other("这一版的发布清单里没有螺壳的安装包") }
+              let bases = hub["urls"] as? [String], !bases.isEmpty else { throw Failure.other(LT("这一版的发布清单里没有螺壳的安装包")) }
         // 地址按清单的顺序试（GitHub、GitLab 镜像），一个不通或下坏了换下一个；查更新时就走了镜像的，镜像先试
         let path = name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? name
         var urls = bases.compactMap { URL(string: $0.replacingOccurrences(of: "{path}", with: path)) }
         if f.mirrored { urls = urls.filter { $0.host == "gitlab.com" } + urls.filter { $0.host != "gitlab.com" } }
-        guard !urls.isEmpty else { throw Failure.other("下载地址不对") }
+        guard !urls.isEmpty else { throw Failure.other(LT("下载地址不对")) }
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let dest = dir.appendingPathComponent("\(f.tag)-\(name)")
         // 上次下好了、只是没换成（授权取消等）：哈希对得上就直接用，不重下
@@ -208,14 +208,14 @@ enum Updater {
             progress(size, size)
             return dest
         }
-        var failure: Error = Failure.other("没有答复")
+        var failure: Error = Failure.other(LT("没有答复"))
         for url in urls {
             progress(0, size)
             do {
                 let data = try FileDownload.fetch(url, timeout: 600) { done in progress(done, size) }
-                guard Int64(data.count) == size else { throw Failure.unverified("安装包大小不对，可能下载时断了") }
+                guard Int64(data.count) == size else { throw Failure.unverified(LT("安装包大小不对，可能下载时断了")) }
                 let got = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-                guard got == sha else { throw Failure.unverified("安装包不完整，可能下载时断了") }
+                guard got == sha else { throw Failure.unverified(LT("安装包不完整，可能下载时断了")) }
                 try data.write(to: dest, options: .atomic)
                 return dest
             } catch { failure = error }
@@ -264,14 +264,14 @@ enum Updater {
     /// 发布清单就是页面上那一版且比现在新（MountedUpgrade.stagedProblem）。对不上就不换。不卸盘；失败时只删暂存的那份
     static func install(localApp app: URL, to tag: String, verified: @escaping () -> Void,
                         confirm: @escaping () -> Bool = { true }) throws {
-        guard FileManager.default.fileExists(atPath: app.path) else { throw Failure.other("安装盘已经推出了，没有换。重新打开安装盘再试") }
+        guard FileManager.default.fileExists(atPath: app.path) else { throw Failure.other(LT("安装盘已经推出了，没有换。重新打开安装盘再试")) }
         let bid = Bundle.main.bundleIdentifier ?? "ai.luoke.core"
         let mine = myBuiltAt
         do {
-            guard run(notarizationCheck.tool, notarizationCheck.arguments(app.path)).0 == 0 else { throw Failure.unverified("安装盘里的螺壳没通过苹果的安全检查") }
+            guard run(notarizationCheck.tool, notarizationCheck.arguments(app.path)).0 == 0 else { throw Failure.unverified(LT("安装盘里的螺壳没通过苹果的安全检查")) }
             try installApp(app, to: tag, notarized: true, detach: {}, verified: verified, confirm: confirm, started: {}, recheck: { staged in
                 if let why = MountedUpgrade.stagedProblem(staged, bundleID: bid, builtAt: mine, tag: tag) { return why }
-                return run(notarizationCheck.tool, notarizationCheck.arguments(staged.path)).0 == 0 ? nil : "拷过来的螺壳没通过苹果的安全检查，没有换"
+                return run(notarizationCheck.tool, notarizationCheck.arguments(staged.path)).0 == 0 ? nil : LT("拷过来的螺壳没通过苹果的安全检查，没有换")
             })
         } catch Failure.keep(let why) {
             throw Failure.other(why)
@@ -281,11 +281,11 @@ enum Updater {
     /// notarized = false 只给开发版的测试入口（--upgrade-from-dmg）：不核公证和团队签名
     private static func installChecked(dmg: URL, to tag: String, notarized: Bool, verified: @escaping () -> Void,
                                        confirm: () -> Bool) throws {
-        guard !notarized || run(notarizationCheck.tool, notarizationCheck.arguments(dmg.path)).0 == 0 else { throw Failure.unverified("安装包没通过苹果的安全检查") }
+        guard !notarized || run(notarizationCheck.tool, notarizationCheck.arguments(dmg.path)).0 == 0 else { throw Failure.unverified(LT("安装包没通过苹果的安全检查")) }
         let (rc, out) = run("/usr/bin/hdiutil", ["attach", "-nobrowse", "-readonly", "-plist", dmg.path])
         guard rc == 0, let plist = try? PropertyListSerialization.propertyList(from: Data(out.utf8), format: nil) as? [String: Any],
               let mount = ((plist["system-entities"] as? [[String: Any]]) ?? []).compactMap({ $0["mount-point"] as? String }).first
-        else { throw Failure.other("安装包挂载不上") }
+        else { throw Failure.other(LT("安装包挂载不上")) }
         // 改名（10-23）：internal-1026 起安装包里叫「螺壳.app」，之前叫「螺壳主控.app」；两个都认
         let app = [AppInfo.appName, AppInfo.legacyName, "螺壳", "螺壳主控"].map { URL(fileURLWithPath: mount).appendingPathComponent("\($0).app") }
             .first { FileManager.default.fileExists(atPath: $0.path) } ?? URL(fileURLWithPath: mount).appendingPathComponent("螺壳.app")
@@ -302,7 +302,7 @@ enum Updater {
         let info = run("/usr/bin/codesign", ["-dv", app.path]).1
         guard vrc == 0, !notarized || info.contains("TeamIdentifier=\(teamID)") else {
             detach()
-            throw Failure.unverified("安装包里的螺壳不是螺壳实验室签的")
+            throw Failure.unverified(LT("安装包里的螺壳不是螺壳实验室签的"))
         }
         // 拷到暂存处再核一次（拷坏了不换），然后 DMG 就用完了：卸下、删掉
         let staged = Installer.stagingDir.appendingPathComponent("\(AppInfo.appName).app")
@@ -311,7 +311,7 @@ enum Updater {
         detach()
         guard copied else {
             try? FileManager.default.removeItem(at: staged)
-            throw Failure.other("没能把新版准备好（拷贝或核对签名没过），原来的螺壳没动")
+            throw Failure.other(LT("没能把新版准备好（拷贝或核对签名没过），原来的螺壳没动"))
         }
         if let why = recheck(staged) {
             try? FileManager.default.removeItem(at: staged)
@@ -323,7 +323,7 @@ enum Updater {
         guard !Installer.needsAdmin || confirm() else {
             try? FileManager.default.removeItem(at: Installer.upgradeFile)
             try? FileManager.default.removeItem(at: staged)
-            throw Failure.keep("这次没有升级")      // 安装包留着：「重试」不用整个重下
+            throw Failure.keep(LT("这次没有升级"))      // 安装包留着：「重试」不用整个重下
         }
         if let why = Swap.start(current: Installer.installed ?? Bundle.main.bundleURL, staged: staged, target: Installer.target,
                                 waitPID: ProcessInfo.processInfo.processIdentifier, admin: Installer.needsAdmin) {
@@ -433,7 +433,7 @@ enum Updater {
     static func offer(local c: MountedUpgrade.Candidate) {
         if current?.upgrading == true { return }
         let f = Found(tag: c.tag, page: "", manifest: ["built_at": c.builtAt], localApp: c.app)
-        let blocked: String? = c.minMacOS.flatMap { Manifests.macOSSatisfies($0) ? nil : Failure.needsMacOS(tag: c.tag, macOS: $0).localizedDescription + "。" }
+        let blocked: String? = c.minMacOS.flatMap { Manifests.macOSSatisfies($0) ? nil : Failure.needsMacOS(tag: c.tag, macOS: $0).localizedDescription + LT("。") }
         let apply = { (m: UpdateModel) in
             m.cancelCheck()
             if let blocked { m.found = nil; m.phase = .info(blocked) } else { m.found = f; m.phase = .found }
@@ -446,14 +446,14 @@ enum Updater {
         }
         let m = UpdateModel(found: nil, autoCheck: false)
         apply(m)
-        switch MainWindow.present(hostID, title: "检查更新", style: .page, closed: { m.answerUpgrade(false) }, { UpdateView(m: m) }) {
+        switch MainWindow.present(hostID, title: LT("检查更新"), style: .page, closed: { m.answerUpgrade(false) }, { UpdateView(m: m) }) {
         case .busy: return          // 别的页正忙着（正在卸载、删数据）：不打断，菜单里照常能检查更新
         case .shown: current = m; return
         case .noWindow: break
         }
         current = m
         let w = NSWindow(contentViewController: NSHostingController(rootView: UpdateView(m: m)))
-        w.title = "检查更新"
+        w.title = LT("检查更新")
         w.styleMask = [.titled, .closable]
         w.setContentSize(NSSize(width: 560, height: 460))
         w.center()
@@ -480,7 +480,7 @@ enum Updater {
         let running = current.flatMap { $0.upgrading ? $0 : nil }
         let m = running ?? UpdateModel(found: nil, autoCheck: false)
         // 用户离开了这一页（点了侧栏）：和原来关掉窗口一样，等着点「输入密码并升级」的算不升级
-        switch MainWindow.present(hostID, title: "检查更新", style: .page, closed: { m.answerUpgrade(false) }, { UpdateView(m: m) }) {
+        switch MainWindow.present(hostID, title: LT("检查更新"), style: .page, closed: { m.answerUpgrade(false) }, { UpdateView(m: m) }) {
         case .busy: return          // 别的页正忙着（正在卸载、删数据）：没开，主窗口停在那一页
         case .shown:
             current = m
@@ -492,7 +492,7 @@ enum Updater {
         if running == nil { m.check() }
         let host = NSHostingController(rootView: UpdateView(m: m))
         let w = NSWindow(contentViewController: host)
-        w.title = "检查更新"
+        w.title = LT("检查更新")
         w.styleMask = [.titled, .closable]
         w.setContentSize(NSSize(width: 560, height: 460))
         w.center()
@@ -507,7 +507,7 @@ enum Updater {
 final class FileDownload: NSObject, URLSessionDownloadDelegate {
     private let progress: (Int64) -> Void
     private let sem = DispatchSemaphore(value: 0)
-    private var result: Result<Data, Error> = .failure(Updater.Failure.other("没有答复"))
+    private var result: Result<Data, Error> = .failure(Updater.Failure.other(LT("没有答复")))
 
     private init(progress: @escaping (Int64) -> Void) { self.progress = progress }
 
@@ -535,7 +535,7 @@ final class FileDownload: NSObject, URLSessionDownloadDelegate {
         } else if let data = try? Data(contentsOf: location) {      // 临时文件在这个回调返回后就没了：当场读出来
             result = .success(data)
         } else {
-            result = .failure(Updater.Failure.other("下载的文件读不出来"))
+            result = .failure(Updater.Failure.other(LT("下载的文件读不出来")))
         }
     }
 
@@ -580,8 +580,8 @@ final class UpdateModel: ObservableObject {
 
     func check() {
         switch Updater.channel {
-        case .local: phase = .info("这是本机版螺壳（\(Updater.myRelease)），由开发者直接换装，不从网上查更新。"); return
-        case .none: phase = .info("这是开发版螺壳，没有发布渠道，不查更新。"); return
+        case .local: phase = .info(LT("这是本机版螺壳（\(Updater.myRelease)），由开发者直接换装，不从网上查更新。")); return
+        case .none: phase = .info(LT("这是开发版螺壳，没有发布渠道，不查更新。")); return
         default: break
         }
         runCheck(Updater.check)
@@ -697,15 +697,15 @@ struct UpdateView: View {
     /// 不查更新的那一版（本机版、开发版）不再写一遍，直接从下面那句说明开始
     static func title(_ m: UpdateModel, inPage: Bool) -> String {
         switch m.phase {
-        case .checking: return "正在查有没有更新"
-        case .info: return inPage ? "" : "检查更新"
-        case .latest: return m.appsWithUpdates.isEmpty ? "已经是最新的" : "螺壳已经是最新的"
-        case .found: return m.found?.localApp != nil ? "安装盘里有新版本：\(m.found?.tag ?? "")" : "有新版本：\(m.found?.tag ?? "")"
-        case .ready: return "\(m.found?.tag ?? "新版")已经下载好了"
-        case .working(let s): return s == 0 ? "正在下载 \(m.found?.tag ?? "")" : (s == 1 ? "正在核对安装包" : "正在升级到 \(m.found?.tag ?? "")")
-        case .offline: return "连不上更新服务器"
-        case .checkFailed: return "没查成"
-        case .unverified: return "安装包核对不过"
+        case .checking: return LT("正在查有没有更新")
+        case .info: return inPage ? "" : LT("检查更新")
+        case .latest: return m.appsWithUpdates.isEmpty ? LT("已经是最新的") : LT("螺壳已经是最新的")
+        case .found: return m.found?.localApp != nil ? LT("安装盘里有新版本：\(m.found?.tag ?? "")") : LT("有新版本：\(m.found?.tag ?? "")")
+        case .ready: return LT("\(m.found?.tag ?? LT("新版"))已经下载好了")
+        case .working(let s): return s == 0 ? LT("正在下载 \(m.found?.tag ?? "")") : (s == 1 ? LT("正在核对安装包") : LT("正在升级到 \(m.found?.tag ?? "")"))
+        case .offline: return LT("连不上更新服务器")
+        case .checkFailed: return LT("没查成")
+        case .unverified: return LT("安装包核对不过")
         case .failed: return UpgradeSteps.failedTitle
         }
     }
@@ -716,7 +716,7 @@ struct UpdateView: View {
         case .info: return ""
         case .latest: return ""
         case .found:
-            return m.found?.localApp != nil ? "" : m.found?.hubSize.map { "约 \(Diagnostics.humanSize($0))" } ?? ""
+            return m.found?.localApp != nil ? "" : m.found?.hubSize.map { LT("约 \(Diagnostics.humanSize($0))") } ?? ""
         case .working, .ready: return ""
         case .offline: return ""
         case .checkFailed: return ""
@@ -728,7 +728,7 @@ struct UpdateView: View {
     // MARK: 正文
 
     /// 安装盘上有新版时，「有新版本」那一页上说的
-    static let localNote = "这一版在你刚打开的安装盘里。点「升级」就行，不用拖进「应用程序」，也不用先退出：螺壳开着时访达不让替换它（会说「正在使用」）。螺壳会先退出，换好新版后自己重新打开。"
+    static var localNote: String { LT("这一版在你刚打开的安装盘里。点「升级」就行，不用拖进「应用程序」，也不用先退出：螺壳开着时访达不让替换它（会说「正在使用」）。螺壳会先退出，换好新版后自己重新打开。") }
 
     @ViewBuilder private var content: some View {
         switch m.phase {
@@ -741,19 +741,19 @@ struct UpdateView: View {
             } else {
                 notes
             }
-            LKNote(icon: "shield-check", text: "螺壳里带的应用跟着一起升级，数据都保留。输入法在「应用」里单独升级。")
+            LKNote(icon: "shield-check", text: LT("螺壳里带的应用跟着一起升级，数据都保留。输入法在「应用」里单独升级。"))
                 .padding(.top, 12)
         case .ready:
-            LKNote(icon: "lock", text: "把新版放进「应用程序」要这台 Mac 的管理员密码。").padding(.top, 12)
+            LKNote(icon: "lock", text: LT("把新版放进「应用程序」要这台 Mac 的管理员密码。")).padding(.top, 12)
         case .working(let s):
-            UpgradeProgress(current: s, line: s == 0 ? (m.total > 0 ? "\(Diagnostics.humanSize(m.done)) / \(Diagnostics.humanSize(m.total))" : "开始下载") : (s == 1 ? "正在核对…" : "螺壳会先退出，换好新版后自己重新打开，大约一分钟。"),
+            UpgradeProgress(current: s, line: s == 0 ? (m.total > 0 ? "\(Diagnostics.humanSize(m.done)) / \(Diagnostics.humanSize(m.total))" : LT("开始下载")) : (s == 1 ? LT("正在核对…") : LT("螺壳会先退出，换好新版后自己重新打开，大约一分钟。")),
                             fraction: s == 0 && m.total > 0 ? Double(m.done) / Double(m.total) : nil)
         case .offline(let why):
-            LKNote(icon: "wifi-off", text: why + "。", kind: .danger)
+            LKNote(icon: "wifi-off", text: why + LT("。"), kind: .danger)
         case .checkFailed(let why):
             LKNote(icon: "triangle-alert", text: why, kind: .danger)
         case .unverified(let why):
-            LKNote(icon: "triangle-alert", text: "\(why)。重试，还不行就在「设置 › 关于」里导出诊断信息发给我们。", kind: .danger)
+            LKNote(icon: "triangle-alert", text: LT("\(why)。重试，还不行就在「设置 › 关于」里导出诊断信息发给我们。"), kind: .danger)
         case .failed(let step, let why):
             UpgradeProgress(current: step, failed: why)
         case .latest:
@@ -766,7 +766,7 @@ struct UpdateView: View {
     /// 螺壳是最新的，但已装的应用有新版本（螺壳不再顺带升级应用）：在这里也提一句，免得以为全都升好了
     @ViewBuilder private var appsNote: some View {
         if !m.appsWithUpdates.isEmpty {
-            LKNote(icon: "circle-arrow-up", text: m.appsWithUpdates.joined(separator: "、") + " 有新版本，在「应用」里升级。", kind: .warning)
+            LKNote(icon: "circle-arrow-up", text: m.appsWithUpdates.map { LT(LTText(stringLiteral: $0)) }.joined(separator: LT("、")) + LT(" 有新版本，在「应用」里升级。"), kind: .warning)
         }
     }
 
@@ -786,37 +786,37 @@ struct UpdateView: View {
         if !inUpgrade {
             Toggle("", isOn: Binding(get: { Updater.autoEnabled }, set: { Updater.autoEnabled = $0 }))
                 .toggleStyle(.switch).controlSize(.mini).tint(.lkPrimary).labelsHidden()
-            Text("每天自动检查").font(.system(size: 12)).foregroundStyle(Color.lkMuted).lineLimit(1).fixedSize()
+            Text(LT("每天自动检查")).font(.system(size: 12)).foregroundStyle(Color.lkMuted).lineLimit(1).fixedSize()
         }
         Spacer()
         switch m.phase {
         case .found:
-            Button("以后再说") { Updater.close() }.buttonStyle(LKSecondaryButton(ghost: true))
+            Button(LT("以后再说")) { Updater.close() }.buttonStyle(LKSecondaryButton(ghost: true))
             let tag = m.found?.tag ?? ""
-            Button(tag.count <= 8 ? "升级到 \(tag)" : "升级") { m.upgrade() }.buttonStyle(LKPrimaryButton())
+            Button(tag.count <= 8 ? LT("升级到 \(tag)") : LT("升级")) { m.upgrade() }.buttonStyle(LKPrimaryButton())
         case .ready:
-            Button("以后再说") { m.answerUpgrade(false) }.buttonStyle(LKSecondaryButton(ghost: true))
-            Button("输入密码并升级") { m.answerUpgrade(true) }.buttonStyle(LKPrimaryButton())
+            Button(LT("以后再说")) { m.answerUpgrade(false) }.buttonStyle(LKSecondaryButton(ghost: true))
+            Button(LT("输入密码并升级")) { m.answerUpgrade(true) }.buttonStyle(LKPrimaryButton())
         case .working:
-            Button("升级中") {}.buttonStyle(LKPrimaryButton()).disabled(true)
+            Button(LT("升级中")) {}.buttonStyle(LKPrimaryButton()).disabled(true)
         case .checking:
-            Button("完成") {}.buttonStyle(LKPrimaryButton()).disabled(true)
+            Button(LT("完成")) {}.buttonStyle(LKPrimaryButton()).disabled(true)
         case .offline, .checkFailed:
             // 主窗口里的一页没有「返回」、也没有关窗口的红点：自己给一个走的按钮
-            if host == .page { Button("以后再说") { Updater.close() }.buttonStyle(LKSecondaryButton(ghost: true)) }
-            Button { m.check() } label: { LKLabel("重试", icon: "rotate-cw") }.buttonStyle(LKPrimaryButton())
+            if host == .page { Button(LT("以后再说")) { Updater.close() }.buttonStyle(LKSecondaryButton(ghost: true)) }
+            Button { m.check() } label: { LKLabel(LT("重试"), icon: "rotate-cw") }.buttonStyle(LKPrimaryButton())
         case .unverified:
-            if host == .page { Button("先用着") { Updater.close() }.buttonStyle(LKSecondaryButton(ghost: true)) }
-            Button { m.upgrade() } label: { LKLabel("重试", icon: "rotate-cw") }.buttonStyle(LKPrimaryButton())
+            if host == .page { Button(LT("先用着")) { Updater.close() }.buttonStyle(LKSecondaryButton(ghost: true)) }
+            Button { m.upgrade() } label: { LKLabel(LT("重试"), icon: "rotate-cw") }.buttonStyle(LKPrimaryButton())
         case .failed:
-            Button("先用着") { Updater.close() }.buttonStyle(LKSecondaryButton(ghost: true))
-            Button { m.upgrade() } label: { LKLabel("重试", icon: "rotate-cw") }.buttonStyle(LKPrimaryButton())
+            Button(LT("先用着")) { Updater.close() }.buttonStyle(LKSecondaryButton(ghost: true))
+            Button { m.upgrade() } label: { LKLabel(LT("重试"), icon: "rotate-cw") }.buttonStyle(LKPrimaryButton())
         case .latest, .info:
             if m.appsWithUpdates.isEmpty {
-                Button("完成") { Updater.close() }.buttonStyle(LKPrimaryButton())
+                Button(LT("完成")) { Updater.close() }.buttonStyle(LKPrimaryButton())
             } else {
-                Button("完成") { Updater.close() }.buttonStyle(LKSecondaryButton(ghost: true))
-                Button("去升级应用") { Updater.close(); AppsWindow.show() }.buttonStyle(LKPrimaryButton())
+                Button(LT("完成")) { Updater.close() }.buttonStyle(LKSecondaryButton(ghost: true))
+                Button(LT("去升级应用")) { Updater.close(); AppsWindow.show() }.buttonStyle(LKPrimaryButton())
             }
         }
     }

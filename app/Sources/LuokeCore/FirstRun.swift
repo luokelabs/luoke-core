@@ -38,7 +38,7 @@ enum FirstRun {
     /// 首次运行开着：主窗口里的，或者自己的窗口
     static var isOpen: Bool { showing || window?.isVisible == true }
 
-    static func show(preselect: String? = nil) { present(FirstRunModel(preselect: preselect), title: "欢迎使用螺壳") }
+    static func show(preselect: String? = nil) { present(FirstRunModel(preselect: preselect), title: LT("欢迎使用螺壳")) }
 
     /// 主控已装好、首次运行已走过：再运行某个应用的安装器，在「应用」窗口那一行里装
     static func showAdd(accessory: String) { AppsWindow.install(accessory) }
@@ -145,6 +145,7 @@ final class FirstRunModel: ObservableObject {
     @Published var planNames: [String] = []        // 交给主控下载的清单项名字
     @Published var progress = ""
     @Published var error: String?
+    private var diskError: String?             // 磁盘不够时报的那句
     @Published var installedInputMethod = false
     @Published var failedReasons: [String: String] = [:]   // 没下下来的那几项为什么：主控照实分清"服务器上没有"、"连不上"、"核对不过"（10-19）
     @Published var failed: [String] = []           // 这轮没下下来 / 没装上的清单项（主控报 failed）：检查页给"重试"，完成页照实说
@@ -191,13 +192,13 @@ final class FirstRunModel: ObservableObject {
         if let eng = Manifests.items()["engine"], let minOS = eng["min_macos"] as? String, !Manifests.macOSSatisfies(minOS) {
             preflightOK = false
             let v = ProcessInfo.processInfo.operatingSystemVersion
-            error = "引擎需要 macOS \(minOS) 或更新，这台 Mac 是 \(v.majorVersion).\(v.minorVersion)；请先升级系统。"
+            error = LT("引擎需要 macOS \(minOS) 或更新，这台 Mac 是 \(v.majorVersion).\(v.minorVersion)；请先升级系统。")
         }
         // 内存低于最低档就不往下走（10-22 定，样板 first-mem）：v1 最低是 16 GB 档，8 GB 的 Mac 跑不动底座
         // （DESIGN 里 8 GB 只跑专用模型是以后的事）。加装、升级时主控已经装着，不拦
         if memTooLow {
             preflightOK = false
-            error = "这台 Mac 只有 \(mem) GB 内存，跑不动螺壳的模型。螺壳需要 \(FirstRunModel.minMemGB) GB 或更多内存。"
+            error = LT("这台 Mac 只有 \(mem) GB 内存，跑不动螺壳的模型。螺壳需要 \(FirstRunModel.minMemGB) GB 或更多内存。")
         }
         loadAccessories()
         // 升级：这台 Mac 的情况不用再看一遍，直接到"要更新的"（步骤条第一步就叫这个；10-21 负责人升级时停在了"先看看这台 Mac"）
@@ -216,19 +217,20 @@ final class FirstRunModel: ObservableObject {
 
     func refreshTierText() {
         let mem = Diagnostics.memGB()
-        tierText = "内存 \(mem) GB → \(tier) GB 档" + (tier != memoryTier ? "（选了省空间；按 \(memoryTier) GB 档也行）" : "")
+        tierText = LT("内存 \(mem) GB → \(tier) GB 档") + (tier != memoryTier ? LT("（选了省空间；按 \(memoryTier) GB 档也行）") : "")
         expectText = FirstRunModel.expectations(tier: tier, chip: Diagnostics.sysctl("machdep.cpu.brand_string"))
         // 磁盘按选的档重算（审查 2026-10-17：之前改选省空间不重算，空间不够装"完整"的人解不开灰掉的"继续"）
         let free = (try? URL(fileURLWithPath: NSHomeDirectory()).resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage) ?? 0
         diskText = "可用磁盘 " + Diagnostics.humanSize(free)
         let need = Manifests.diskNeeded(tier: tier)    // 按清单里本档要下的东西算，不另写一份数字
         let diskOK = upgrade != nil || free > need      // 升级时模型多半已经在了，不按整档的数字拦
-        let diskMsg = "磁盘可用空间不到 \(Diagnostics.humanSize(need))，装不下引擎和模型。" + (tierChoices.count > 1 && tier == memoryTier ? "可以改选「省空间」。" : "")
+        let diskMsg = LT("磁盘可用空间不到 \(Diagnostics.humanSize(need))，装不下引擎和模型。") + (tierChoices.count > 1 && tier == memoryTier ? LT("可以改选「省空间」。") : "")
         if diskOK {
-            if error?.hasPrefix("磁盘可用空间") == true { error = nil }
+            if let d = diskError, error == d { error = nil }     // 只清自己报的那句（字跟界面语言走，不再按中文开头认）
             preflightOK = error == nil
         } else {
             preflightOK = false
+            diskError = diskMsg
             error = diskMsg
         }
     }
@@ -248,12 +250,12 @@ final class FirstRunModel: ObservableObject {
         if !fromManifest.isEmpty {
             for a in fromManifest {
                 let installed = installedIDs.contains(a.id)
-                let unavailable: String? = Manifests.macOSSatisfies(a.minMacOS) ? nil : "需要 macOS \(a.minMacOS ?? "") 或更新；这台 Mac 是 \(ProcessInfo.processInfo.operatingSystemVersion.majorVersion)"
+                let unavailable: String? = Manifests.macOSSatisfies(a.minMacOS) ? nil : LT("需要 macOS \(a.minMacOS ?? "") 或更新；这台 Mac 是 \(ProcessInfo.processInfo.operatingSystemVersion.majorVersion)")
                 let selected = unavailable == nil && (preselect == nil ? !installed : (a.id == preselect && !installed))
                 found.append(AccessoryChoice(id: a.id, name: a.name, bundleID: a.bundleID, type: a.type, memory: a.memory, size: a.size, installed: installed, unavailable: unavailable, selected: selected))
             }
         } else {
-            let known = [("luoke-mail", "螺壳邮件助手", "ai.luoke.mail", "app", true), ("luoke-ime", "螺壳输入法", "ai.luoke.inputmethod.Luoke", "input-method", true)]
+            let known = [("luoke-mail", LT("螺壳邮件助手"), "ai.luoke.mail", "app", true), ("luoke-ime", LT("螺壳输入法"), "ai.luoke.inputmethod.Luoke", "input-method", true)]
             for (id, name, bid, type, mem) in known {
                 let installed = installedIDs.contains(id)
                 found.append(AccessoryChoice(id: id, name: name, bundleID: bid, type: type, memory: mem, size: 0, installed: installed, unavailable: nil, selected: preselect == nil ? true : id == preselect))
@@ -277,7 +279,7 @@ final class FirstRunModel: ObservableObject {
         if let ime = exp["ime"] as? [String: String], let line = ime[m1 ? "m1" : (pro ? "pro" : "base")] {
             lines.append(line)
         }
-        return lines.joined(separator: "\n")
+        return lines.map { LT(LTText(stringLiteral: $0)) }.joined(separator: "\n")     // 配方里是中文，查主窗口的表
     }
 
     /// 一屏说清要下载什么：本档的模型（还没有的）、引擎包（没装的）、勾选的配件、随之要装的螺壳记忆
@@ -292,7 +294,7 @@ final class FirstRunModel: ObservableObject {
     /// 这一档的底座模型（配方 assignment[档].base）；别的都是专用模型（打分、嵌入）
     private func modelRow(_ m: String) -> PlanRow {
         let base = ((Manifests.recipe()?["assignment"] as? [String: Any])?[tier] as? [String: Any])?["base"] as? String
-        return PlanRow(name: m == base ? "底座模型" : "专用模型", detail: ModelName.display(Manifests.modelDir(m) ?? m), size: Diagnostics.humanSize(Manifests.itemSize(m)))
+        return PlanRow(name: m == base ? LT("底座模型") : LT("专用模型"), detail: ModelName.display(Manifests.modelDir(m) ?? m), size: Diagnostics.humanSize(Manifests.itemSize(m)))
     }
 
     func makePlan() {
@@ -301,9 +303,9 @@ final class FirstRunModel: ObservableObject {
         if let up = upgrade, Manifests.hasRelease {
             // 升级：只补引擎包没装的（版本变了就是没装）、本档还没有的模型；数据和已有的模型不动。
             // 应用不在这里换（早会 #13：螺壳和应用各自升级）：有新版的在「应用」页里单独升，旧版照常能用（主控不核配件版本）
-            p.append(PlanRow(name: "螺壳", detail: "\(up.from) → \(up.to)", size: "已换好"))
+            p.append(PlanRow(name: LT("螺壳"), detail: "\(up.from) → \(up.to)", size: LT("已换好")))
             if !Manifests.engineInstalled(), Manifests.items()["engine"] != nil {
-                p.append(PlanRow(name: "推理引擎", detail: engineLabel(), size: Diagnostics.humanSize(Manifests.itemSize("engine"))))
+                p.append(PlanRow(name: LT("推理引擎"), detail: engineLabel(), size: Diagnostics.humanSize(Manifests.itemSize("engine"))))
                 names.append("engine"); planLabels["engine"] = p.last
             }
             for m in Manifests.modelsFor(tier: tier) where !Manifests.modelInstalled(m) {
@@ -315,9 +317,9 @@ final class FirstRunModel: ObservableObject {
             return
         }
         if Manifests.hasRelease {
-            p.append(PlanRow(name: "螺壳", detail: Updater.myRelease, size: "已装好"))
+            p.append(PlanRow(name: LT("螺壳"), detail: Updater.myRelease, size: LT("已装好")))
             if !Manifests.engineInstalled(), Manifests.items()["engine"] != nil {
-                p.append(PlanRow(name: "推理引擎", detail: engineLabel(), size: Diagnostics.humanSize(Manifests.itemSize("engine"))))
+                p.append(PlanRow(name: LT("推理引擎"), detail: engineLabel(), size: Diagnostics.humanSize(Manifests.itemSize("engine"))))
                 names.append("engine"); planLabels["engine"] = p.last
             }
             for m in Manifests.modelsFor(tier: tier) where !Manifests.modelInstalled(m) {
@@ -327,24 +329,24 @@ final class FirstRunModel: ObservableObject {
             let selected = accessories.filter { $0.selected && !$0.installed }
             let byID = Dictionary(Manifests.accessories().map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
             for a in selected {
-                p.append(PlanRow(name: a.name, detail: byID[a.id]?.version ?? "", size: Diagnostics.humanSize(a.size)))
+                p.append(PlanRow(name: LT(LTText(stringLiteral: a.name)), detail: byID[a.id]?.version ?? "", size: Diagnostics.humanSize(a.size)))
                 names.append(a.id); planLabels[a.id] = p.last
             }
             let installedIDs = Set(Accessories.installed().map { $0.accessory })
             if selected.contains(where: { $0.memory }) || accessories.contains(where: { $0.installed && $0.memory }),
                let mem = Manifests.accessories().first(where: { $0.type == "component" }), !installedIDs.contains(mem.id), !names.contains(mem.id) {
-                p.append(PlanRow(name: mem.name, detail: mem.version, size: Diagnostics.humanSize(mem.size)))
+                p.append(PlanRow(name: LT(LTText(stringLiteral: mem.name)), detail: mem.version, size: Diagnostics.humanSize(mem.size)))
                 names.append(mem.id); planLabels[mem.id] = p.last
             }
         } else {
             if Manifests.bundledEngineMatches() {
-                p.append(PlanRow(name: "推理引擎", detail: engineLabel(), size: "已装好"))
+                p.append(PlanRow(name: LT("推理引擎"), detail: engineLabel(), size: LT("已装好")))
             } else {
-                p.append(PlanRow(name: "推理引擎", detail: Manifests.enginePackage().name + "（开发版：用本机已装的）" + (Manifests.engineProblem().map { "——\($0)" } ?? ""), size: "—"))
+                p.append(PlanRow(name: LT("推理引擎"), detail: Manifests.enginePackage().name + LT("（开发版：用本机已装的）") + (Manifests.engineProblem().map { "——\($0)" } ?? ""), size: "—"))
             }
             let base = tier != "128" ? ("Qwen3.5-9B-4bit", "5.8 GB") : ("gemma-4-26b-a4b-it-8bit", "26 GB")
-            p.append(PlanRow(name: "底座模型", detail: ModelName.display(base.0), size: base.1))
-            if accessories.contains(where: { $0.selected && $0.id == "luoke-ime" }) { p.append(PlanRow(name: "专用模型", detail: ModelName.display("Qwen3.5-0.8B-Base-4bit"), size: "0.5 GB")) }
+            p.append(PlanRow(name: LT("底座模型"), detail: ModelName.display(base.0), size: base.1))
+            if accessories.contains(where: { $0.selected && $0.id == "luoke-ime" }) { p.append(PlanRow(name: LT("专用模型"), detail: ModelName.display("Qwen3.5-0.8B-Base-4bit"), size: "0.5 GB")) }
         }
         plan = p
         // 顺序：应用 .app（几十 MB，装好就打开，测试者可以趁模型下载时连邮箱）→ 引擎包 → 模型（小的先）
@@ -359,7 +361,7 @@ final class FirstRunModel: ObservableObject {
     var totalText: String {
         guard Manifests.hasRelease else { return "" }
         let total = planNames.reduce(Int64(0)) { $0 + Manifests.itemSize($1) }
-        return total > 0 ? "合计 " + Diagnostics.humanSize(total) + "（按 20 MB/s 约 \(max(1, total / (20 << 20) / 60)) 分钟）" : ""
+        return total > 0 ? LT("合计 ") + Diagnostics.humanSize(total) + LT("（按 20 MB/s 约 \(max(1, total / (20 << 20) / 60)) 分钟）") : ""
     }
 
     /// "下载"一步：有发布清单就让主控按清单真下载并安装；没有就退回开发版的办法——从本机来源目录放符号链接。
@@ -370,7 +372,7 @@ final class FirstRunModel: ObservableObject {
         try? fm.createDirectory(atPath: AppInfo.modelDir, withIntermediateDirectories: true)
         installedInputMethod = FirstRunModel.showsInputMethod(accessories, upgrade: upgrade != nil)
         if Manifests.hasRelease {
-            progress = "螺壳正在按发布清单下载…"
+            progress = LT("螺壳正在按发布清单下载…")
             if upgrade == nil { HubModel.shared.startHub() }
             let names = planNames      // 升级只补引擎和模型，不换应用（应用在「应用」窗口里各自升级），所以这里不用先结束应用
             DispatchQueue.global().async { self.driveDownloads(names: names) }
@@ -394,11 +396,11 @@ final class FirstRunModel: ObservableObject {
             } catch { Thread.sleep(forTimeInterval: 2) }
         }
         guard started else {
-            DispatchQueue.main.async { self.progress = refusal ?? "螺壳没接下载请求（看 app.log）"; self.step = .smoke }
+            DispatchQueue.main.async { self.progress = refusal ?? LT("螺壳没接下载请求（看 app.log）"); self.step = .smoke }
             return
         }
         if names.isEmpty {
-            DispatchQueue.main.async { self.progress = "没有要下载的"; self.step = .smoke }
+            DispatchQueue.main.async { self.progress = LT("没有要下载的"); self.step = .smoke }
             return
         }
         var opened = Set<String>()
@@ -419,14 +421,14 @@ final class FirstRunModel: ObservableObject {
                         Accessories.launchResident()
                         if let m = Accessories.installed().first(where: { $0.accessory == name }), m.type == "app", !Accessories.isRunning(m.bundleID) {
                             AppPlacement.open(m.app)
-                            self.progress = "已装好并打开：\(m.name)。模型还在下载，可以先在应用里把邮箱连上。\n" + self.progress
+                            self.progress = LT("已装好并打开：\(m.name)。模型还在下载，可以先在应用里把邮箱连上。\n") + self.progress
                         }
                     }
                 }
                 let done = (d["done"] as? NSNumber)?.int64Value ?? 0
                 let total = (d["total"] as? NSNumber)?.int64Value ?? 0
                 let pct = total > 0 ? Int(Double(done) / Double(total) * 100) : 0
-                lines.append("\(name)：\(state == "done" ? "完成" : (state == "failed" ? "失败 " + (d["error"] as? String ?? "") : "\(pct)%（\(Diagnostics.humanSize(done)) / \(Diagnostics.humanSize(total))）"))")
+                lines.append("\(name)：\(state == "done" ? LT("完成") : (state == "failed" ? LT("失败 ") + (d["error"] as? String ?? "") : "\(pct)%（\(Diagnostics.humanSize(done)) / \(Diagnostics.humanSize(total))）"))")
                 if state == "queued" || state == "downloading" { allDone = false }
             }
             DispatchQueue.main.async { self.progress = lines.joined(separator: "\n"); self.liveDownloads = dl }
@@ -461,7 +463,7 @@ final class FirstRunModel: ObservableObject {
         guard !names.isEmpty else { return }
         failed = []
         step = .fetching
-        progress = "重新下载：" + names.joined(separator: "、")
+        progress = LT("重新下载：") + names.joined(separator: LT("、"))
         DispatchQueue.global().async { self.driveDownloads(names: names) }
     }
 
@@ -479,10 +481,10 @@ final class FirstRunModel: ObservableObject {
     /// 完成页的第一句：有没装上的就照实说，不说"装好了"
     var doneText: String {
         if !failed.isEmpty {
-            let names = failed.map { n in Manifests.accessories().first(where: { $0.id == n })?.name ?? n }
-            return "安装失败：" + names.joined(separator: "、") + "。可重新打开对应的安装器重试。"
+            let names = failed.map { n in LT(LTText(stringLiteral: Manifests.accessories().first(where: { $0.id == n })?.name ?? n)) }
+            return LT("安装失败：") + names.joined(separator: LT("、")) + LT("。可重新打开对应的安装器重试。")
         }
-        return "螺壳将常驻菜单栏，各应用现已可以使用本机模型。"
+        return LT("螺壳将常驻菜单栏，各应用现已可以使用本机模型。")
     }
 
     private func linkFromSource() {
@@ -500,20 +502,20 @@ final class FirstRunModel: ObservableObject {
                     try fm.createSymbolicLink(atPath: to, withDestinationPath: from)
                     linked.append((n as NSString).lastPathComponent)
                 } catch {
-                    missing.append(n + "（放不了链接：\(error.localizedDescription)）")
+                    missing.append(n + LT("（放不了链接：\(error.localizedDescription)）"))
                 }
             } else {
                 missing.append(n)
             }
         }
-        progress = "已放好：" + (linked.isEmpty ? "无" : linked.joined(separator: "、"))
-        if !missing.isEmpty { progress += "\n来源目录里没有：" + missing.joined(separator: "、") + "（相关任务会显示需下载）" }
+        progress = LT("已放好：") + (linked.isEmpty ? LT("无") : linked.joined(separator: LT("、")))
+        if !missing.isEmpty { progress += LT("\n来源目录里没有：") + missing.joined(separator: LT("、")) + LT("（相关任务会显示需下载）") }
     }
 
     /// 冒烟检查没通过（例如网络或内存一时的问题）：让主控再做一次，结果从 /status 的 smoke 回来。
     /// 主控接下以后马上换上它此刻的状态再 then：定时刷新留下的快照里还是上一次的「没通过」，升级卡片点了重试会马上又失败
     func rerunSmoke(then: (() -> Void)? = nil) {
-        progress = "正在重新检查…"
+        progress = LT("正在重新检查…")
         DispatchQueue.global().async {
             let client = HubModel.shared.client
             do {
@@ -525,7 +527,7 @@ final class FirstRunModel: ObservableObject {
                 }
             } catch {
                 DispatchQueue.main.async {
-                    self.progress = "没能发起：" + ((error as? HubError)?.message ?? error.localizedDescription)
+                    self.progress = LT("没能发起：") + ((error as? HubError)?.message ?? error.localizedDescription)
                     then?()
                 }
             }
@@ -535,9 +537,9 @@ final class FirstRunModel: ObservableObject {
     func registerLoginItem() {
         do {
             try LoginItem.register()
-            progress = "已注册登录项"
+            progress = LT("已注册登录项")
         } catch {
-            progress = "登录项没注册上：\(error.localizedDescription)（开发版未签名时系统可能拒绝）"
+            progress = LT("登录项没注册上：\(error.localizedDescription)（开发版未签名时系统可能拒绝）")
         }
     }
 
@@ -660,7 +662,7 @@ final class FirstRunModel: ObservableObject {
                 return NotifyRow(id: m.accessory, name: m.name, bundleID: m.bundleID, exe: exe, state: st)
             }
             if let id = Bundle.main.bundleIdentifier, let st = FirstRunModel.ownNotifyState() {
-                rows.insert(NotifyRow(id: "luoke-core", name: "螺壳", bundleID: id, exe: nil, state: st), at: 0)
+                rows.insert(NotifyRow(id: "luoke-core", name: LT("螺壳"), bundleID: id, exe: nil, state: st), at: 0)
             }
             DispatchQueue.main.async {
                 self.notifyRows = rows
@@ -688,7 +690,7 @@ final class FirstRunModel: ObservableObject {
             return
         }
         DispatchQueue.global().async {
-            let p = Spawn.process(exe.path, ["--notify", r.name, "", "通知打开了：有事会在这里提醒你。"])
+            let p = Spawn.process(exe.path, ["--notify", r.name, "", LT("通知打开了：有事会在这里提醒你。")])
             p.standardOutput = FileHandle.nullDevice
             p.standardError = FileHandle.nullDevice
             try? p.run()
@@ -739,7 +741,7 @@ struct FirstRunView: View {
     @ObservedObject private var hub = HubModel.shared
 
     /// 步骤（luoke-core#15，brand ui/src/install/Install.tsx）：首次安装 5 步；本机试跑并在「下载安装」里。升级不走这里（UpgradeWindow）
-    private let steps = ["这台 Mac", "选应用", "确认下载", "下载安装", "完成"]
+    private let steps = [LT("这台 Mac"), LT("选应用"), LT("确认下载"), LT("下载安装"), LT("完成")]
     private var stepIndex: Int {
         [FirstRunModel.Step.preflight: 0, .accessories: 1, .consent: 2, .fetching: 3, .smoke: 3, .done: 4][m.step] ?? 0
     }
@@ -788,17 +790,17 @@ struct FirstRunView: View {
         let chip = Diagnostics.sysctl("machdep.cpu.brand_string")
         let v = ProcessInfo.processInfo.operatingSystemVersion
         let facts: [(icon: String, label: String, value: String)] = [
-            (icon: "cpu", label: "芯片", value: chip.isEmpty ? "Apple 芯片" : chip),
-            (icon: "memory-stick", label: "内存", value: "\(mem) GB"),
-            (icon: "hard-drive", label: "可用磁盘", value: m.diskText.replacingOccurrences(of: "可用磁盘 ", with: "")),
-            (icon: "monitor", label: "系统", value: "macOS \(v.majorVersion).\(v.minorVersion)" + (v.patchVersion > 0 ? ".\(v.patchVersion)" : "")),
+            (icon: "cpu", label: LT("芯片"), value: chip.isEmpty ? LT("Apple 芯片") : chip),
+            (icon: "memory-stick", label: LT("内存"), value: "\(mem) GB"),
+            (icon: "hard-drive", label: LT("可用磁盘"), value: m.diskText.replacingOccurrences(of: "可用磁盘 ", with: "")),
+            (icon: "monitor", label: LT("系统"), value: "macOS \(v.majorVersion).\(v.minorVersion)" + (v.patchVersion > 0 ? ".\(v.patchVersion)" : "")),
         ]
         let choice = Manifests.tierChoices(memGB: mem).first { $0.tier == m.tier }
         return VStack(alignment: .leading, spacing: 0) {
-            LKTitle(title: "先看看这台 Mac", sub: m.memTooLow ? "这台 Mac 现在还装不了。" : nil)
+            LKTitle(title: LT("先看看这台 Mac"), sub: m.memTooLow ? LT("这台 Mac 现在还装不了。") : nil)
             HStack(spacing: 8) {
                 ForEach(facts, id: \.label) { f in
-                    let bad = f.label == "内存" && m.memTooLow
+                    let bad = f.label == LT("内存") && m.memTooLow
                     VStack(alignment: .leading, spacing: 2) {
                         LKIcon(f.icon).foregroundStyle(Color.lkMuted).padding(.bottom, 6)
                         Text(f.label).font(.system(size: 12)).foregroundStyle(Color.lkMuted)
@@ -812,7 +814,7 @@ struct FirstRunView: View {
                 }
             }
             if m.tierChoices.count > 1 {
-                Text("占多少空间").font(.system(size: 14, weight: .medium)).padding(.top, 24).padding(.bottom, 8)
+                Text(LT("占多少空间")).font(.system(size: 14, weight: .medium)).padding(.top, 24).padding(.bottom, 8)
                 VStack(spacing: 8) {
                     ForEach(m.tierChoices, id: \.tier) { c in
                         let on = m.chosenTier == c.tier
@@ -824,7 +826,7 @@ struct FirstRunView: View {
                                         Text(c.label).font(.system(size: 14, weight: .medium))
                                         Text(ModelName.display(c.base)).font(.system(size: 13)).foregroundStyle(Color.lkMuted)
                                         Spacer()
-                                        Text("约 \(String(format: "%.0f", c.sizeGB)) GB").font(.system(size: 13)).foregroundStyle(Color.lkMuted).monospacedDigit()
+                                        Text(LT("约 \(String(format: "%.0f", c.sizeGB)) GB")).font(.system(size: 13)).foregroundStyle(Color.lkMuted).monospacedDigit()
                                     }
                                 }
                             }
@@ -835,15 +837,15 @@ struct FirstRunView: View {
                         .buttonStyle(.plain)
                     }
                 }
-                Text("装完也能在螺壳的设置里换；换了会下载另一个模型。").font(.system(size: 13)).foregroundStyle(Color.lkMuted).padding(.top, 8)
+                Text(LT("装完也能在螺壳的设置里换；换了会下载另一个模型。")).font(.system(size: 13)).foregroundStyle(Color.lkMuted).padding(.top, 8)
             } else if let c = choice, !m.memTooLow {
-                Text("会装的模型").font(.system(size: 14, weight: .medium)).padding(.top, 24).padding(.bottom, 8)
+                Text(LT("会装的模型")).font(.system(size: 14, weight: .medium)).padding(.top, 24).padding(.bottom, 8)
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 8) {
                         LKBadge(text: ModelName.display(c.base), kind: .outline)
-                        Text("\(c.tier) GB 档").font(.system(size: 12)).foregroundStyle(Color.lkMuted)
+                        Text(LT("\(c.tier) GB 档")).font(.system(size: 12)).foregroundStyle(Color.lkMuted)
                         Spacer()
-                        Text("约 \(String(format: "%.0f", c.sizeGB)) GB").font(.system(size: 14)).monospacedDigit()
+                        Text(LT("约 \(String(format: "%.0f", c.sizeGB)) GB")).font(.system(size: 14)).monospacedDigit()
                     }
                     if !m.expectText.isEmpty { Text(m.expectText).font(.system(size: 13)).foregroundStyle(Color.lkMuted).fixedSize(horizontal: false, vertical: true) }
                 }
@@ -860,14 +862,14 @@ struct FirstRunView: View {
 
     private var appsPage: some View {
         VStack(alignment: .leading, spacing: 0) {
-            LKTitle(title: "要装哪些应用", sub: nil)
+            LKTitle(title: LT("要装哪些应用"), sub: nil)
             LKGroup {
                 do {
                     HStack(spacing: 14) {
                         if let img = appIcon("luoke-core") { Image(nsImage: img).resizable().frame(width: 44, height: 44).clipShape(.rect(cornerRadius: 10)) }
                         VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 8) { Text("螺壳").font(.system(size: 14, weight: .medium)); LKBadge(text: "必装", kind: .secondary) }
-                            Text("在本机跑模型").font(.system(size: 13)).foregroundStyle(Color.lkMuted)
+                            HStack(spacing: 8) { Text(LT("螺壳")).font(.system(size: 14, weight: .medium)); LKBadge(text: LT("必装"), kind: .secondary) }
+                            Text(LT("在本机跑模型")).font(.system(size: 13)).foregroundStyle(Color.lkMuted)
                         }
                         Spacer()
                         LKIcon("check", size: 15).foregroundStyle(Color.lkMuted)
@@ -881,11 +883,11 @@ struct FirstRunView: View {
                         if let img = appIcon(a.id) { Image(nsImage: img).resizable().frame(width: 44, height: 44).clipShape(.rect(cornerRadius: 10)) }
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 8) {
-                                Text(a.name).font(.system(size: 14, weight: .medium))
-                                if a.installed { LKBadge(text: "已装", kind: .secondary) }
+                                Text(LT(LTText(stringLiteral: a.name))).font(.system(size: 14, weight: .medium))   // 清单里是中文名
+                                if a.installed { LKBadge(text: LT("已装"), kind: .secondary) }
                             }
-                            Text(a.unavailable ?? (a.type == "input-method" ? "本机联想的中文输入法"
-                                                   : (a.memory ? "用本机模型理收件箱" : "")))
+                            Text(a.unavailable ?? (a.type == "input-method" ? LT("本机联想的中文输入法")
+                                                   : (a.memory ? LT("用本机模型理收件箱") : "")))
                                 .font(.system(size: 13)).foregroundStyle(a.unavailable == nil ? Color.lkMuted : Color.lkDanger)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
@@ -901,7 +903,7 @@ struct FirstRunView: View {
 
     private var consentPage: some View {
         VStack(alignment: .leading, spacing: 0) {
-            LKTitle(title: "要下载这些", sub: nil)
+            LKTitle(title: LT("要下载这些"), sub: nil)
             LKGroup {
                 ForEach(Array(m.plan.enumerated()), id: \.offset) { i, item in
                     if i > 0 { Divider().overlay(Color.lkBorder) }
@@ -918,11 +920,11 @@ struct FirstRunView: View {
             VStack(spacing: 8) {
                 if m.oldIMEInTrash {
                     // luoke-ime#15：旧的输入法副本还在废纸篓里时，同一个登录会话里装新版，系统常常还绑着旧的、切不过去
-                    LKNote(icon: "trash-2", text: "废纸篓里有旧的螺壳输入法。先清空废纸篓、注销并重新登录一次再装，输入法更容易一次就能用；也可以直接装，装完切不过去时再重新登录。", kind: .warning)
+                    LKNote(icon: "trash-2", text: LT("废纸篓里有旧的螺壳输入法。先清空废纸篓、注销并重新登录一次再装，输入法更容易一次就能用；也可以直接装，装完切不过去时再重新登录。"), kind: .warning)
                 }
                 if Manifests.hasRelease {
-                    LKNote(icon: "shield-check", text: "螺壳和引擎来自 GitHub Releases，模型来自 ModelScope。每个文件核对过哈希才会用。")
-                    LKNote(icon: "search", text: "下载前会先在本机找同一个模型（oMLX、Hugging Face、LM Studio 的目录）。找到了就直接用，不再下载，也不动原来的文件。")
+                    LKNote(icon: "shield-check", text: LT("螺壳和引擎来自 GitHub Releases，模型来自 ModelScope。每个文件核对过哈希才会用。"))
+                    LKNote(icon: "search", text: LT("下载前会先在本机找同一个模型（oMLX、Hugging Face、LM Studio 的目录）。找到了就直接用，不再下载，也不动原来的文件。"))
                 }
             }
             .padding(.top, 16)
@@ -936,15 +938,15 @@ struct FirstRunView: View {
 
     private var fetchRows: [FetchRow] {
         // 第一行是主控自己：这时它已经装好 / 换好了（样板 first-fetch-failed）
-        [FetchRow(id: "hub", label: "螺壳", state: .done, right: "已装好")] + m.planNames.map { n in
+        [FetchRow(id: "hub", label: LT("螺壳"), state: .done, right: LT("已装好"))] + m.planNames.map { n in
             let d = downloads[n] ?? [:]
             let label = m.planLabels[n].map { $0.name + ($0.detail.isEmpty ? "" : "  ") } ?? n
             let total = (d["total"] as? NSNumber)?.int64Value ?? Manifests.itemSize(n)
             let done = (d["done"] as? NSNumber)?.int64Value ?? 0
             switch d["state"] as? String {
-            case "done": return FetchRow(id: n, label: label, state: .done, right: "已装好")
+            case "done": return FetchRow(id: n, label: label, state: .done, right: LT("已装好"))
             case "failed":
-                let why = m.failedReasons[n].flatMap { $0.isEmpty ? nil : $0 } ?? "没下下来，可以重试。"
+                let why = m.failedReasons[n].flatMap { $0.isEmpty ? nil : $0 } ?? LT("没下下来，可以重试。")
                 return FetchRow(id: n, label: label, state: .fail,
                                 right: done > 0 ? "\(Diagnostics.humanSize(done)) / \(Diagnostics.humanSize(total))" : Diagnostics.humanSize(total), detail: why)
             case "downloading": return FetchRow(id: n, label: label, state: .busy, right: "\(Diagnostics.humanSize(done)) / \(Diagnostics.humanSize(total))")
@@ -963,14 +965,14 @@ struct FirstRunView: View {
             total += t
             done += (d["state"] as? String) == "done" ? t : ((d["done"] as? NSNumber)?.int64Value ?? 0)
         }
-        guard total > 0 else { return (m.step == .smoke ? 1 : 0, m.step == .smoke ? "完成" : "准备下载") }
+        guard total > 0 else { return (m.step == .smoke ? 1 : 0, m.step == .smoke ? LT("完成") : LT("准备下载")) }
         let f = min(1, Double(done) / Double(total))
-        if f >= 1 || m.step == .smoke { return (1, "完成") }
-        var text = "下载中"
+        if f >= 1 || m.step == .smoke { return (1, LT("完成")) }
+        var text = LT("下载中")
         if let start = m.fetchStarted, Date().timeIntervalSince(start) >= 10, f >= 0.02 {
             let rate = Double(done) / Date().timeIntervalSince(start)
             let left = Double(total - done) / max(1, rate)
-            text += left < 60 ? " · 还剩不到 1 分钟" : " · 还剩约 \(Int((left / 60).rounded(.up))) 分钟"
+            text += left < 60 ? LT(" · 还剩不到 1 分钟") : LT(" · 还剩约 \(Int((left / 60).rounded(.up))) 分钟")
         }
         return (f, text)
     }
@@ -992,14 +994,14 @@ struct FirstRunView: View {
 
     private var fetchTitle: (String, String?) {
         switch fetchOutcome {
-        case .working: return ("正在下载安装", nil)
-        case .ok: return ("下载安装完成", nil)
-        case .fetchFailed: return ("有 \(m.failed.count) 项没下下来", "可以重试，也可以先继续。")
-        case .smokeFailed: return ("本机试跑没通过", nil)
-        case .smokeDeferred: return ("本机试跑推迟了", "内存空出来后会自动试跑。")
-        case .noBase: return ("引擎里没有底座模型", nil)
-        case .hubDown: return ("螺壳没有启动", nil)
-        case .engineDown: return ("引擎没有启动", nil)
+        case .working: return (LT("正在下载安装"), nil)
+        case .ok: return (LT("下载安装完成"), nil)
+        case .fetchFailed: return (LT("有 \(m.failed.count) 项没下下来"), LT("可以重试，也可以先继续。"))
+        case .smokeFailed: return (LT("本机试跑没通过"), nil)
+        case .smokeDeferred: return (LT("本机试跑推迟了"), LT("内存空出来后会自动试跑。"))
+        case .noBase: return (LT("引擎里没有底座模型"), nil)
+        case .hubDown: return (LT("螺壳没有启动"), nil)
+        case .engineDown: return (LT("引擎没有启动"), nil)
         }
     }
 
@@ -1009,8 +1011,8 @@ struct FirstRunView: View {
         return VStack(alignment: .leading, spacing: 0) {
             LKTitle(title: fetchTitle.0, sub: fetchTitle.1)
             if outcome == .hubDown {
-                LKNote(icon: "triangle-alert", text: (hub.hubExit.map { "螺壳进程退出了（代码 \($0)）。" } ?? ((hub.hubError ?? "螺壳进程起不来") + "。"))
-                       + "点击「重试」，如仍无法启动请在「设置 › 隐私与权限」或顶部菜单「帮助」中导出诊断信息。", kind: .danger)
+                LKNote(icon: "triangle-alert", text: (hub.hubExit.map { LT("螺壳进程退出了（代码 \($0)）。") } ?? ((hub.hubError ?? LT("螺壳进程起不来")) + LT("。")))
+                       + LT("点击「重试」，如仍无法启动请在「设置 › 隐私与权限」或顶部菜单「帮助」中导出诊断信息。"), kind: .danger)
             } else {
             if outcome == .working {
             VStack(alignment: .leading, spacing: 6) {
@@ -1040,23 +1042,23 @@ struct FirstRunView: View {
                 Divider().overlay(Color.lkBorder)
                 HStack(spacing: 12) {
                     LKStateIcon(state: smokeState)
-                    Text("本机试跑").font(.system(size: 14)).foregroundStyle(m.step == .smoke ? Color.lkForeground : Color.lkMuted)
+                    Text(LT("本机试跑")).font(.system(size: 14)).foregroundStyle(m.step == .smoke ? Color.lkForeground : Color.lkMuted)
                     Spacer()
                     Text(smokeText).font(.system(size: 13)).foregroundStyle(Color.lkMuted)
                         .multilineTextAlignment(.trailing).fixedSize(horizontal: false, vertical: true)
                 }
                 switch outcome {
                 case .smokeFailed:
-                    LKNote(icon: "triangle-alert", text: "先点「重新检查」。还不行可以先继续，再在「设置 › 关于」里导出诊断信息发给我们。", kind: .danger)
+                    LKNote(icon: "triangle-alert", text: LT("先点「重新检查」。还不行可以先继续，再在「设置 › 关于」里导出诊断信息发给我们。"), kind: .danger)
                         .padding(.top, 6)
                 case .smokeDeferred:
-                    LKNote(icon: "triangle-alert", text: "例如你自己的 oMLX 正加载着大模型。可以先继续，不影响使用。", kind: .warning).padding(.top, 6)
+                    LKNote(icon: "triangle-alert", text: LT("例如你自己的 oMLX 正加载着大模型。可以先继续，不影响使用。"), kind: .warning).padding(.top, 6)
                 case .noBase:
-                    LKNote(icon: "triangle-alert", text: "退出螺壳、重新打开再走一遍，还不行就在「设置 › 关于」里导出诊断信息发给我们。", kind: .danger).padding(.top, 6)
+                    LKNote(icon: "triangle-alert", text: LT("退出螺壳、重新打开再走一遍，还不行就在「设置 › 关于」里导出诊断信息发给我们。"), kind: .danger).padding(.top, 6)
                 case .engineDown:
                     LKNote(icon: "triangle-alert",
                            text: ((hub.status?.engineProblems ?? []).map { $0 + "\n" }.joined())
-                               + "点「重试」会重新启动螺壳。还不行可以先继续，再在「设置 › 关于」里导出诊断信息发给我们。", kind: .danger)
+                               + LT("点「重试」会重新启动螺壳。还不行可以先继续，再在「设置 › 关于」里导出诊断信息发给我们。"), kind: .danger)
                         .padding(.top, 6)
                 default: EmptyView()
                 }
@@ -1074,14 +1076,14 @@ struct FirstRunView: View {
     }
 
     private var smokeText: String {
-        guard m.step == .smoke else { return "下完后自动做" }
-        guard let st = hub.status else { return "等螺壳启动…" }
-        if st.base == nil && st.engineReady { return "缺底座" }
-        if st.smokeDeferred { return "稍后自动做" }
-        if st.smokeOK == true { return "通过" }
-        if st.smokeOK == false { return "没通过" }
-        if st.engineDown { return "引擎没起来" }
-        return st.phase == "starting" ? "加载模型…" : "等螺壳报告…"
+        guard m.step == .smoke else { return LT("下完后自动做") }
+        guard let st = hub.status else { return LT("等螺壳启动…") }
+        if st.base == nil && st.engineReady { return LT("缺底座") }
+        if st.smokeDeferred { return LT("稍后自动做") }
+        if st.smokeOK == true { return LT("通过") }
+        if st.smokeOK == false { return LT("没通过") }
+        if st.engineDown { return LT("引擎没起来") }
+        return st.phase == "starting" ? LT("加载模型…") : LT("等螺壳报告…")
     }
 
     private var donePage: some View {
@@ -1089,7 +1091,7 @@ struct FirstRunView: View {
             HStack(spacing: 16) {
                 if let k = LKAsset.image(m.failed.isEmpty ? "k-wow.webp" : "k-peek.webp") { Image(nsImage: k).resizable().scaledToFit().frame(width: 64, height: 64) }
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(m.failed.isEmpty ? "安装完成" : "部分安装完成")
+                    Text(m.failed.isEmpty ? LT("安装完成") : LT("部分安装完成"))
                         .font(.system(size: 20, weight: .semibold))
                     if !doneSub.isEmpty {
                         Text(doneSub).font(.system(size: 14)).foregroundStyle(Color.lkMuted).fixedSize(horizontal: false, vertical: true)
@@ -1104,11 +1106,11 @@ struct FirstRunView: View {
                         HStack(spacing: 12) {
                             if let img = LKAsset.image("app-mail.png") { Image(nsImage: img).resizable().frame(width: 36, height: 36).clipShape(.rect(cornerRadius: 8)) }
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("螺壳邮件助手").font(.system(size: 14, weight: .medium))
-                                Text("首次打开时需连接邮箱。").font(.system(size: 13)).foregroundStyle(Color.lkMuted)
+                                Text(LT("螺壳邮件助手")).font(.system(size: 14, weight: .medium))
+                                Text(LT("首次打开时需连接邮箱。")).font(.system(size: 13)).foregroundStyle(Color.lkMuted)
                             }
                             Spacer()
-                            Button("打开") {
+                            Button(LT("打开")) {
                                 guard let a = Accessories.installed().first(where: { $0.accessory == "luoke-mail" }) else { return }
                                 if a.bundled, let b = BundledApps.named(a.accessory) { b.open() } else { AppPlacement.open(a.app) }    // 收进来的 a.app 是螺壳自己
                             }
@@ -1120,8 +1122,8 @@ struct FirstRunView: View {
                     HStack(spacing: 12) {
                         if let img = LKAsset.image("app-core.png") { Image(nsImage: img).resizable().frame(width: 36, height: 36).clipShape(.rect(cornerRadius: 8)) }
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("螺壳").font(.system(size: 14, weight: .medium))
-                            Text("位于菜单栏的海螺图标中。").font(.system(size: 13)).foregroundStyle(Color.lkMuted)
+                            Text(LT("螺壳")).font(.system(size: 14, weight: .medium))
+                            Text(LT("位于菜单栏的海螺图标中。")).font(.system(size: 13)).foregroundStyle(Color.lkMuted)
                         }
                         Spacer()
                     }
@@ -1135,12 +1137,12 @@ struct FirstRunView: View {
                     HStack(spacing: 12) {
                         LKAppIcon(accessory: SearchHelper.accessory, size: 36)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("螺壳搜索").font(.system(size: 14, weight: .medium))
-                            Text("按内容查找文件和照片。开启时 macOS 会请求访问权限。").font(.system(size: 13)).foregroundStyle(Color.lkMuted)
+                            Text(LT("螺壳搜索")).font(.system(size: 14, weight: .medium))
+                            Text(LT("按内容查找文件和照片。开启时 macOS 会请求访问权限。")).font(.system(size: 13)).foregroundStyle(Color.lkMuted)
                         }
                         Spacer()
-                        if searchOn { LKBadge(text: "已开启", kind: .success) } else {
-                            Button("开启") { SearchActivation.show { searchOn = true } }.buttonStyle(LKPrimaryButton())
+                        if searchOn { LKBadge(text: LT("已开启"), kind: .success) } else {
+                            Button(LT("开启")) { SearchActivation.show { searchOn = true } }.buttonStyle(LKPrimaryButton())
                         }
                     }
                     .padding(.horizontal, 16).padding(.vertical, 12)
@@ -1153,15 +1155,15 @@ struct FirstRunView: View {
                     HStack(spacing: 12) {
                         LKAppIcon(accessory: ScanHelper.accessory, size: 36)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("螺壳扫描").font(.system(size: 14, weight: .medium))
-                            Text("检查这台 Mac 的安全和存储空间。开启时需要完全磁盘访问权限。").font(.system(size: 13))
+                            Text(LT("螺壳扫描")).font(.system(size: 14, weight: .medium))
+                            Text(LT("检查这台 Mac 的安全和存储空间。开启时需要完全磁盘访问权限。")).font(.system(size: 13))
                         }
                         Spacer()
                         if scanOn && !fullDisk {
                             // 开启时跳过了授权：开着，但做不了多少，不写「已开启」（11-21 16 GB 测试机复验）
-                            Button("授权") { PermissionWindow.show(app: ScanHelper.accessory, id: "fda") }.buttonStyle(LKPrimaryButton())
-                        } else if scanOn { LKBadge(text: "已开启", kind: .success) } else {
-                            Button("开启") {
+                            Button(LT("授权")) { PermissionWindow.show(app: ScanHelper.accessory, id: "fda") }.buttonStyle(LKPrimaryButton())
+                        } else if scanOn { LKBadge(text: LT("已开启"), kind: .success) } else {
+                            Button(LT("开启")) {
                                 PermissionWindow.show(app: ScanHelper.accessory, id: "fda", enabling: true) {
                                     ScanHelper.enable { why in if why == nil { scanOn = true } }
                                 }
@@ -1184,11 +1186,11 @@ struct FirstRunView: View {
                             Text(r.name).font(.system(size: 14))
                             Spacer()
                             switch r.state {
-                            case "ok": LKBadge(text: "通知已开启", kind: .success)
-                            case "ask": Button("允许通知") { m.askNotifications(r) }.buttonStyle(LKSecondaryButton())
+                            case "ok": LKBadge(text: LT("通知已开启"), kind: .success)
+                            case "ask": Button(LT("允许通知")) { m.askNotifications(r) }.buttonStyle(LKSecondaryButton())
                             default:
-                                LKBadge(text: "通知已关闭", kind: .warning)
-                                Button("打开通知设置") { m.openNotificationSettings(r) }.buttonStyle(LKSecondaryButton())
+                                LKBadge(text: LT("通知已关闭"), kind: .warning)
+                                Button(LT("打开通知设置")) { m.openNotificationSettings(r) }.buttonStyle(LKSecondaryButton())
                             }
                         }
                         .padding(.horizontal, 16).padding(.vertical, 10)
@@ -1212,43 +1214,43 @@ struct FirstRunView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
                 LKIcon("keyboard")
-                Text(m.inputMethodState == "ready" ? "螺壳输入法已添加" : "待完成：将螺壳输入法添加到系统").font(.system(size: 14, weight: .medium))
+                Text(m.inputMethodState == "ready" ? LT("螺壳输入法已添加") : LT("待完成：将螺壳输入法添加到系统")).font(.system(size: 14, weight: .medium))
                 Spacer()
-                if m.inputMethodState == "ready" { LKBadge(text: "已添加", kind: .success) }
-                else if m.inputMethodState == "added_not_selectable" { LKBadge(text: "系统收录中", kind: .secondary) }
+                if m.inputMethodState == "ready" { LKBadge(text: LT("已添加"), kind: .success) }
+                else if m.inputMethodState == "added_not_selectable" { LKBadge(text: LT("系统收录中"), kind: .secondary) }
                 else {
-                    Button { m.tutorialStep = 0 } label: { LKLabel("图文教程", icon: "images", size: 15).font(.system(size: 13)) }
+                    Button { m.tutorialStep = 0 } label: { LKLabel(LT("图文教程"), icon: "images", size: 15).font(.system(size: 13)) }
                         .buttonStyle(.borderless).foregroundStyle(Color.lkForeground)
-                    LKBadge(text: "待添加", kind: .warning)
+                    LKBadge(text: LT("待添加"), kind: .warning)
                 }
             }
             if m.inputMethodState == "ready" {
-                Text("切换到螺壳后，可在下方输入框中输入 nihao 测试。").font(.system(size: 13)).foregroundStyle(Color.lkMuted)
+                Text(LT("切换到螺壳后，可在下方输入框中输入 nihao 测试。")).font(.system(size: 13)).foregroundStyle(Color.lkMuted)
                 HStack(spacing: 8) {
-                    TextField("在此输入", text: $m.tryText).textFieldStyle(.roundedBorder).focused($tryFocused)
+                    TextField(LT("在此输入"), text: $m.tryText).textFieldStyle(.roundedBorder).focused($tryFocused)
                         .onChange(of: m.refocusTry) {
                             // 切过去以后松开再拿回焦点：文本框重新接输入法，才用得上刚切过去的螺壳
                             tryFocused = false
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { tryFocused = true }
                         }
-                    Button("切换到螺壳") { m.selectInputMethod() }.buttonStyle(LKSecondaryButton())
+                    Button(LT("切换到螺壳")) { m.selectInputMethod() }.buttonStyle(LKSecondaryButton())
                 }
                 if m.selectFailed && m.reregistered {
                     // 重新登记过还是切不过去：多半是这次登录里系统的输入法服务（imklaunchagent 这类，不归我们结束），再点也没用；
                     // 原因没坐实，文案只说"没认上"（luoke-ime 10-22）。注销时这个窗口也会关，所以不说"页面会自己更新"
-                    LKNote(icon: "log-out", text: "仍无法切换：系统未识别螺壳输入法。请注销并重新登录（苹果菜单 → 退出登录），之后在菜单栏的输入法菜单中选择「螺壳」。", kind: .warning)
+                    LKNote(icon: "log-out", text: LT("仍无法切换：系统未识别螺壳输入法。请注销并重新登录（苹果菜单 → 退出登录），之后在菜单栏的输入法菜单中选择「螺壳」。"), kind: .warning)
                 } else if m.selectFailed || FirstRunModel.otherIMECopies > 0 {
-                    Text(m.selectFailed ? "切换失败。这台 Mac 上可能还登记着其他螺壳输入法副本（例如废纸篓中的旧版本），系统关联到了那一份。请点按下方按钮重新登记，然后再次切换。"
-                                        : "这台 Mac 上还登记着其他螺壳输入法副本（例如废纸篓中的旧版本）。无法切换时，请点按下方按钮重新登记。")
+                    Text(m.selectFailed ? LT("切换失败。这台 Mac 上可能还登记着其他螺壳输入法副本（例如废纸篓中的旧版本），系统关联到了那一份。请点按下方按钮重新登记，然后再次切换。")
+                                        : LT("这台 Mac 上还登记着其他螺壳输入法副本（例如废纸篓中的旧版本）。无法切换时，请点按下方按钮重新登记。"))
                         .font(.system(size: 13)).foregroundStyle(Color.lkWarningText).fixedSize(horizontal: false, vertical: true)
-                    Button(m.reregistering ? "正在重新登记…" : "重新登记输入法") { m.reregisterInputMethod() }
+                    Button(m.reregistering ? LT("正在重新登记…") : LT("重新登记输入法")) { m.reregisterInputMethod() }
                         .buttonStyle(LKSecondaryButton()).disabled(m.reregistering)
                 }
             } else if m.inputMethodState == "added_not_selectable" {
-                Text("已添加，系统正在收录螺壳输入法，请稍候…").font(.system(size: 13)).foregroundStyle(Color.lkMuted)
+                Text(LT("已添加，系统正在收录螺壳输入法，请稍候…")).font(.system(size: 13)).foregroundStyle(Color.lkMuted)
             } else {
                 LKFlow(spacing: 4, lineSpacing: 6) {
-                    ForEach(Array(["打开键盘设置", "文字输入 · 输入法 · 编辑…", "左下角 +", "简体中文", "螺壳", "添加"].enumerated()), id: \.offset) { i, x in
+                    ForEach(Array([LT("打开键盘设置"), LT("文字输入 · 输入法 · 编辑…"), LT("左下角 +"), LT("简体中文"), LT("螺壳"), LT("添加")].enumerated()), id: \.offset) { i, x in
                         HStack(spacing: 4) {   // 箭头跟着前一步，换行时留在行尾，新的一行从步骤开始
                             Text(x).font(.system(size: 12)).lineLimit(1).fixedSize().padding(.horizontal, 5).padding(.vertical, 2)
                                 .background(Color.lkMutedBg).clipShape(.rect(cornerRadius: 4))
@@ -1256,14 +1258,14 @@ struct FirstRunView: View {
                         }
                     }
                 }
-                Text("英文系统中分别为 Chinese, Simplified 和 Luoke 螺壳。列表中没有螺壳时，完全退出系统设置（⌘Q）后重新打开。")
+                Text(LT("英文系统中分别为 Chinese, Simplified 和 Luoke 螺壳。列表中没有螺壳时，完全退出系统设置（⌘Q）后重新打开。"))
                     .font(.system(size: 12)).foregroundStyle(Color.lkMuted).fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: 12) {
-                    Button { m.openKeyboardSettings() } label: { LKLabel("打开键盘设置", icon: "square-arrow-out-up-right") }
+                    Button { m.openKeyboardSettings() } label: { LKLabel(LT("打开键盘设置"), icon: "square-arrow-out-up-right") }
                         .buttonStyle(LKSecondaryButton())
-                    Text("添加完成后此处自动更新").font(.system(size: 12)).foregroundStyle(Color.lkMuted)
+                    Text(LT("添加完成后此处自动更新")).font(.system(size: 12)).foregroundStyle(Color.lkMuted)
                 }
-                Text("系统可能提示「输入法能看到你输入的内容」，所有输入法均有此提示。螺壳输入法不联网：输入的文字在本机处理，默认记入本机的螺壳记忆，不交给可读取内容的云服务；如不需要记录，可在螺壳「螺壳输入法 › 设置」的「记忆记录」中关闭「记录输入内容到记忆」。")
+                Text(LT("系统可能提示「输入法能看到你输入的内容」，所有输入法均有此提示。螺壳输入法不联网：输入的文字在本机处理，默认记入本机的螺壳记忆，不交给可读取内容的云服务；如不需要记录，可在螺壳「螺壳输入法 › 设置」的「记忆记录」中关闭「记录输入内容到记忆」。"))
                     .font(.system(size: 12)).foregroundStyle(Color.lkMuted).fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -1273,23 +1275,25 @@ struct FirstRunView: View {
 
     /// 图文教程：每步一张系统设置的截图（Resources/ui/guide/step<N>.jpg，简体中文、浅色）配一句话。
     /// 图和句子照输入法自己的添加引导拷过来（luoke-ime AddGuide.swift 的 AddGuideView.tutorial），两边要一致
-    static let imeTutorial = [
-        "打开系统设置的「键盘」，在「文字输入」下找到「输入法」，点按右侧的「编辑…」。",
-        "在弹出的窗口中，点按左下角的「+」。",
-        "在左侧选择「简体中文」，右侧选择「螺壳」，点按「添加」。确认列表中已有螺壳后，点按「完成」。",
-    ]
+    static var imeTutorial: [String] {
+        [
+            LT("打开系统设置的「键盘」，在「文字输入」下找到「输入法」，点按右侧的「编辑…」。"),
+            LT("在弹出的窗口中，点按左下角的「+」。"),
+            LT("在左侧选择「简体中文」，右侧选择「螺壳」，点按「添加」。确认列表中已有螺壳后，点按「完成」。"),
+        ]
+    }
 
     /// 完成页上点「图文教程」后整页换成教程（输入法还没加上时才有）；加上了 inputMethodState 一变就自动回到完成页
     private func imeTutorial(_ step: Int) -> some View {
         let count = Self.imeTutorial.count
         return VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 8) {
-                Button { m.tutorialStep = nil } label: { LKLabel("返回", icon: "chevron-left", size: 15).font(.system(size: 13)) }
+                Button { m.tutorialStep = nil } label: { LKLabel(LT("返回"), icon: "chevron-left", size: 15).font(.system(size: 13)) }
                     .buttonStyle(.borderless).foregroundStyle(Color.lkMuted)
                 Spacer()
-                Text("添加螺壳输入法 · 第 \(step + 1) / \(count) 步").font(.system(size: 14, weight: .medium))
+                Text(LT("添加螺壳输入法 · 第 \(step + 1) / \(count) 步")).font(.system(size: 14, weight: .medium))
                 Spacer()
-                LKBadge(text: "待添加", kind: .warning)
+                LKBadge(text: LT("待添加"), kind: .warning)
             }
             Group {
                 if let image = LKAsset.image("guide/step\(step + 1).jpg") {
@@ -1303,14 +1307,14 @@ struct FirstRunView: View {
             .frame(maxWidth: .infinity, maxHeight: 300)
             Text(Self.imeTutorial[step]).font(.system(size: 14)).fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 8) {
-                Button { m.openKeyboardSettings() } label: { LKLabel("打开键盘设置", icon: "square-arrow-out-up-right") }
+                Button { m.openKeyboardSettings() } label: { LKLabel(LT("打开键盘设置"), icon: "square-arrow-out-up-right") }
                     .buttonStyle(LKSecondaryButton())
                 Spacer()
-                Button("上一步") { m.tutorialStep = step - 1 }.buttonStyle(LKSecondaryButton(ghost: true)).disabled(step == 0)
+                Button(LT("上一步")) { m.tutorialStep = step - 1 }.buttonStyle(LKSecondaryButton(ghost: true)).disabled(step == 0)
                 if step + 1 < count {
-                    Button("下一步") { m.tutorialStep = step + 1 }.buttonStyle(LKSecondaryButton())
+                    Button(LT("下一步")) { m.tutorialStep = step + 1 }.buttonStyle(LKSecondaryButton())
                 } else {
-                    Button("完成") { m.tutorialStep = nil }.buttonStyle(LKSecondaryButton())
+                    Button(LT("完成")) { m.tutorialStep = nil }.buttonStyle(LKSecondaryButton())
                 }
             }
         }
@@ -1323,45 +1327,45 @@ struct FirstRunView: View {
             switch m.step {
             case .preflight:
                 Spacer()
-                Button("继续") { m.applyTierChoice(); m.step = .accessories }
+                Button(LT("继续")) { m.applyTierChoice(); m.step = .accessories }
                     .buttonStyle(LKPrimaryButton()).disabled(!m.preflightOK)
             case .accessories:
-                Button("上一步") { m.step = .preflight }.buttonStyle(LKSecondaryButton(ghost: true))
+                Button(LT("上一步")) { m.step = .preflight }.buttonStyle(LKSecondaryButton(ghost: true))
                 Spacer()
-                Button("继续") { m.makePlan(); m.step = .consent }.buttonStyle(LKPrimaryButton())
+                Button(LT("继续")) { m.makePlan(); m.step = .consent }.buttonStyle(LKPrimaryButton())
             case .consent:
-                Button("上一步") { m.step = .accessories }.buttonStyle(LKSecondaryButton(ghost: true))
+                Button(LT("上一步")) { m.step = .accessories }.buttonStyle(LKSecondaryButton(ghost: true))
                 Spacer()
-                Button("开始下载") { m.fetch() }.buttonStyle(LKPrimaryButton())
+                Button(LT("开始下载")) { m.fetch() }.buttonStyle(LKPrimaryButton())
             case .fetching:
                 Spacer()
-                Button("继续") {}.buttonStyle(LKPrimaryButton()).disabled(true)      // 样板：下完、试跑过才能点
+                Button(LT("继续")) {}.buttonStyle(LKPrimaryButton()).disabled(true)      // 样板：下完、试跑过才能点
             case .smoke:
                 Spacer()
                 let next = { m.registerLoginItem(); m.launchResidentAccessories(); m.step = .done }
                 switch fetchOutcome {
                 case .fetchFailed:
-                    Button("先继续") { next() }.buttonStyle(LKSecondaryButton())
-                    Button { m.retryFailed() } label: { LKLabel("重试", icon: "rotate-cw") }.buttonStyle(LKPrimaryButton())
+                    Button(LT("先继续")) { next() }.buttonStyle(LKSecondaryButton())
+                    Button { m.retryFailed() } label: { LKLabel(LT("重试"), icon: "rotate-cw") }.buttonStyle(LKPrimaryButton())
                 case .smokeFailed:
-                    Button { m.rerunSmoke() } label: { LKLabel("重新检查", icon: "rotate-cw") }.buttonStyle(LKSecondaryButton())
-                    Button("继续") { next() }.buttonStyle(LKPrimaryButton())
+                    Button { m.rerunSmoke() } label: { LKLabel(LT("重新检查"), icon: "rotate-cw") }.buttonStyle(LKSecondaryButton())
+                    Button(LT("继续")) { next() }.buttonStyle(LKPrimaryButton())
                 case .ok, .smokeDeferred, .noBase:
-                    Button("继续") { next() }.buttonStyle(LKPrimaryButton())
+                    Button(LT("继续")) { next() }.buttonStyle(LKPrimaryButton())
                 case .hubDown:
-                    Button { hub.startHub() } label: { LKLabel("重试", icon: "rotate-cw") }
+                    Button { hub.startHub() } label: { LKLabel(LT("重试"), icon: "rotate-cw") }
                         .buttonStyle(LKPrimaryButton())
                 case .engineDown:
                     // 重试 = 重启主控：熔断只在主控重启时清掉，引擎也跟着重新起
-                    Button("先继续") { next() }.buttonStyle(LKSecondaryButton())
-                    Button { hub.restartHub() } label: { LKLabel("重试", icon: "rotate-cw") }.buttonStyle(LKPrimaryButton())
+                    Button(LT("先继续")) { next() }.buttonStyle(LKSecondaryButton())
+                    Button { hub.restartHub() } label: { LKLabel(LT("重试"), icon: "rotate-cw") }.buttonStyle(LKPrimaryButton())
                 case .working:
-                    Button("继续") {}.buttonStyle(LKPrimaryButton()).disabled(true)
+                    Button(LT("继续")) {}.buttonStyle(LKPrimaryButton()).disabled(true)
                 }
             case .done:
                 Spacer()
-                if !m.failed.isEmpty { Button { m.retryFailed() } label: { LKLabel("重试", icon: "rotate-cw") }.buttonStyle(LKSecondaryButton()) }
-                Button("完成") { FirstRun.finish() }.buttonStyle(LKPrimaryButton())
+                if !m.failed.isEmpty { Button { m.retryFailed() } label: { LKLabel(LT("重试"), icon: "rotate-cw") }.buttonStyle(LKSecondaryButton()) }
+                Button(LT("完成")) { FirstRun.finish() }.buttonStyle(LKPrimaryButton())
             }
         }
         .padding(.horizontal, 32).padding(.vertical, 14)

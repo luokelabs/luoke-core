@@ -349,6 +349,8 @@ final class HubModel: ObservableObject {
         // 用户在设置里换了界面语言：常驻的邮件助手换一个进程，主控下一次读状态时就知道（refresh 里核对）
         UILanguage.watch { [weak self] _ in
             MailHelper.languageChanged()
+            MenuBar.shared.languageChanged()
+            MainWindow.languageChanged()
             self?.refresh()
         }
         if problem == nil {

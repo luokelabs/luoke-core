@@ -987,7 +987,7 @@ class ContractConstantsTest(unittest.TestCase):
         self.assertEqual(set(swift_modes), set(dispatch.POWER_COOLDOWN))
         # 后台暂停的原因码：派发器会给出的每一个，本体都有文字
         py_reasons = set(re.findall(r'reasons\.append\("([a-z_]+)"\)', dispatch_py))
-        swift_names = set(re.findall(r'"([a-z_]+)": "[^"]+"', re.search(r'let names: \[String: String\] = \[([^\]]+)\]', cli_src).group(1)))
+        swift_names = set(re.findall(r'"([a-z_]+)": (?:LT\()?"[^"]+"', re.search(r'let names: \[String: String\] = \[([^\]]+)\]', cli_src).group(1)))
         self.assertEqual(py_reasons, swift_names)
         # 引擎已装的判断：两边都把配方引擎版本去掉 "omlx-" 前缀再和 Info.plist 的 CFBundleShortVersionString 比
         self.assertIn('hasPrefix("omlx-")', inst_src)
@@ -7734,6 +7734,11 @@ class InstallTest(unittest.TestCase):
         p.env_dir, p.lab, p.release_path, p.log = d, False, os.path.join(d, "release.json"), (lambda m: None)
         open(p.release_path, "w").write("{}")
         p.recipe, p.bundled_engine_path, p.bundled_engine_version = h.recipe, exe, "0.1.0"
+        # 只用过打进来的引擎、从没下过引擎包：没有 engines/，什么都不删、不抛异常
+        p.env_dir = tempfile.mkdtemp()
+        self.assertFalse(os.path.exists(os.path.join(p.env_dir, "engines")))
+        self.assertEqual(p.prune_old_engines(), [])
+        p.env_dir = d
         os.makedirs(os.path.join(d, "engines", "omlx-0.7.2", "oMLX.app", "Contents"))
         self.assertEqual(p.prune_old_engines(), ["omlx-0.7.2"])
 

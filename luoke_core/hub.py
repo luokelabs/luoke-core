@@ -1022,6 +1022,8 @@ class Hub:
         if self.lab or not self.release_path or not os.path.exists(self.release_path) or not cur:
             return []
         root = os.path.join(self.env_dir, "engines")
+        if not os.path.isdir(root):       # 只用过打进螺壳的引擎、从没下过引擎包：没有 engines/
+            return []
         removed = []
         for name in sorted(os.listdir(root)):
             p = os.path.join(root, name)

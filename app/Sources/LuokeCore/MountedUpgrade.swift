@@ -54,11 +54,11 @@ enum MountedUpgrade {
     /// 暂存的那份要是我们的 bundle id、发布清单写的就是页面上那一版、比现在这份新；不是就说原因（nil = 对得上）
     static func stagedProblem(_ staged: URL, bundleID: String, builtAt mine: Double, tag: String) -> String? {
         let (bid, m) = describe(staged)
-        guard bid == bundleID else { return "安装盘上的不是螺壳，没有换" }
+        guard bid == bundleID else { return LT("安装盘上的不是螺壳，没有换") }
         let release = m?["release"] as? String ?? ""
         let built = (m?["built_at"] as? NSNumber)?.doubleValue ?? 0
         guard release == tag, built > mine else {
-            return "安装盘上的螺壳已经不是 \(tag)（现在是 \(release.isEmpty ? "认不出的版本" : release)），没有换。重新打开要装的那个安装盘再试"
+            return LT("安装盘上的螺壳已经不是 \(tag)（现在是 \(release.isEmpty ? LT("认不出的版本") : release)），没有换。重新打开要装的那个安装盘再试")
         }
         return nil
     }
@@ -96,7 +96,7 @@ enum MountedUpgrade {
             guard let c = candidate(onVolume: volume, bundleID: bid, builtAt: mine) else { return }
             DispatchQueue.main.async {
                 guard canOffer() else { return }
-                BundledApps.note("安装盘 \(volume.path) 里有新版 \(c.tag)：打开检查更新")
+                BundledApps.note(LT("安装盘 \(volume.path) 里有新版 \(c.tag)：打开检查更新"))
                 Updater.offer(local: c)
             }
         }

@@ -216,7 +216,7 @@ struct LKReleaseNotes: View {
     var body: some View {
         if !text.isEmpty {
             let lines = Self.lines(text)
-            Text("这一版有什么不同").font(.system(size: 14, weight: .semibold)).padding(.bottom, 8)
+            Text(LT("这一版有什么不同")).font(.system(size: 14, weight: .semibold)).padding(.bottom, 8)
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
                     if line.bullet {
@@ -451,7 +451,7 @@ struct LKBrandLockup: View {
             Image(nsImage: img).resizable().interpolation(.high)
                 .aspectRatio(img.size.width / max(img.size.height, 1), contentMode: .fit)
                 .frame(height: height)
-                .accessibilityLabel("螺壳")
+                .accessibilityLabel(LT("螺壳"))
         }
     }
 }
@@ -487,7 +487,7 @@ struct LKRail: View {
             }
             Spacer()
             // brand DESIGN §7：安装栏底部一句隐私说明（10-23 审计恢复）
-            Text("模型在这台 Mac 上运行，数据不经过任何云服务。").font(.system(size: 11)).foregroundStyle(Color.lkMuted)
+            Text(LT("模型在这台 Mac 上运行，数据不经过任何云服务。")).font(.system(size: 11)).foregroundStyle(Color.lkMuted)
                 .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 4)
             LKBrandLockup(height: 20).padding(.horizontal, 4).padding(.top, 16)
         }
@@ -578,11 +578,11 @@ enum UIRender {
             AccessoryChoice(id: "luoke-mail", name: "螺壳邮件助手", bundleID: "ai.luoke.mail", type: "app", memory: true, size: 42_000_000, installed: false, unavailable: nil, selected: true),
             AccessoryChoice(id: "luoke-ime", name: "螺壳输入法", bundleID: "ai.luoke.inputmethod.Luoke", type: "input-method", memory: true, size: 33_000_000, installed: false, unavailable: nil, selected: true),
         ]
-        let plan = [FirstRunModel.PlanRow(name: "螺壳", detail: "internal-1022", size: "已装好"),
-                    FirstRunModel.PlanRow(name: "推理引擎", detail: "oMLX 0.7.0", size: "126 MB"),
-                    FirstRunModel.PlanRow(name: "底座模型", detail: "Qwen3.5-9B", size: "5.8 GB"),
-                    FirstRunModel.PlanRow(name: "螺壳邮件助手", detail: "0.16.7", size: "42 MB"),
-                    FirstRunModel.PlanRow(name: "螺壳输入法", detail: "0.1.11", size: "33 MB")]
+        let plan = [FirstRunModel.PlanRow(name: LT("螺壳"), detail: "internal-1022", size: LT("已装好")),
+                    FirstRunModel.PlanRow(name: LT("推理引擎"), detail: "oMLX 0.7.0", size: "126 MB"),
+                    FirstRunModel.PlanRow(name: LT("底座模型"), detail: "Qwen3.5-9B", size: "5.8 GB"),
+                    FirstRunModel.PlanRow(name: LT("螺壳邮件助手"), detail: "0.16.7", size: "42 MB"),
+                    FirstRunModel.PlanRow(name: LT("螺壳输入法"), detail: "0.1.11", size: "33 MB")]
         func model(_ step: FirstRunModel.Step) -> FirstRunModel {
             let m = FirstRunModel(preselect: nil)
             m.accessories = apps
@@ -855,7 +855,7 @@ enum UIRender {
         shot("upgrade-done", up { $0.done = true; $0.model.releaseNotes = notes }, NSSize(width: 560, height: 460))
         shot("upgrade-done-long", up { $0.done = true; $0.model.releaseNotes = longNotes }, NSSize(width: 560, height: 460))
         shot("upgrade-done-apps", up { $0.done = true; $0.model.releaseNotes = notes; $0.appsWithUpdates = ["螺壳邮件助手"] }, NSSize(width: 560, height: 460))
-        shot("upgrade-failed", up { $0.failure = UpgradeFlow.Failure(step: 3, title: "升级未完成", detail: "推理引擎 oMLX 0.7.2 没更新上：连不上更新服务器。没更新上的还是原来的，照常能用。", retry: .downloads) }, NSSize(width: 560, height: 460))
+        shot("upgrade-failed", up { $0.failure = UpgradeFlow.Failure(step: 3, title: UpgradeSteps.failedTitle, detail: "推理引擎 oMLX 0.7.2 没更新上：连不上更新服务器。没更新上的还是原来的，照常能用。", retry: .downloads) }, NSSize(width: 560, height: 460))
         let api = AppsModel()
         api.rows = [AppsModel.Row(id: "luoke-mail", name: "螺壳邮件助手", type: "app", installed: "0.17.15", latest: "0.17.15", size: 42_000_000, unavailable: nil),
                     AppsModel.Row(id: "luoke-ime", name: "螺壳输入法", type: "input-method", installed: nil, latest: "0.1.11", size: 33_000_000, unavailable: nil)]

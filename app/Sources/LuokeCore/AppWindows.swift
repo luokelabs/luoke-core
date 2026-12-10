@@ -129,13 +129,13 @@ struct InstallerProgressView: View {
                 UpgradeProgress(current: 2, failed: why, diagnose: !m.askSettings)
             } footer: {
                 Spacer()
-                Button("先用着") { m.later() }.buttonStyle(LKSecondaryButton(ghost: true))
+                Button(LT("先用着")) { m.later() }.buttonStyle(LKSecondaryButton(ghost: true))
                 if m.askSettings && !m.openedSettings {
                     // 是系统设置的问题，不是重试的问题：先去开权限；开过设置回来再给「重试」
-                    Button("打开系统设置") { InstallerProgress.openAppManagement(); m.openedSettings = true }
+                    Button(LT("打开系统设置")) { InstallerProgress.openAppManagement(); m.openedSettings = true }
                         .buttonStyle(LKPrimaryButton()).keyboardShortcut(.defaultAction)
                 } else {
-                    Button { m.failed = nil; m.retry() } label: { LKLabel("重试", icon: "rotate-cw") }
+                    Button { m.failed = nil; m.retry() } label: { LKLabel(LT("重试"), icon: "rotate-cw") }
                         .buttonStyle(LKPrimaryButton()).keyboardShortcut(.defaultAction)
                 }
             }
@@ -144,7 +144,7 @@ struct InstallerProgressView: View {
                 UpgradeProgress(current: 2, line: m.text)
             } footer: {
                 Spacer()
-                Button("升级中") {}.buttonStyle(LKPrimaryButton()).disabled(true)
+                Button(LT("升级中")) {}.buttonStyle(LKPrimaryButton()).disabled(true)
             }
         }
     }
@@ -161,7 +161,7 @@ enum InstallerProgress {
         let host = NSHostingController(rootView: InstallerProgressView(m: m))
         // 一个窗口的例外：安装器在换包，旧螺壳已经退了、新的还没起，没有主窗口；这时只有这一个窗口
         let w = NSWindow(contentViewController: host)
-        w.title = "检查更新"
+        w.title = LT("检查更新")
         w.styleMask = [.titled]
         w.setContentSize(NSSize(width: 560, height: 460))
         w.center()

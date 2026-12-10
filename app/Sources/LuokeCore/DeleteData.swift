@@ -12,10 +12,10 @@ enum DeleteData {
         window?.close()
         let m = DeleteDataModel(accessory: accessory, name: name)
         // 别的页正忙着（正在卸载）时没开（busy），主窗口停在那一页
-        if MainWindow.present(hostID, title: "删除数据", style: .page, canLeave: { m.step != .working }, { DeleteDataView(m: m) }) != .noWindow { return }
+        if MainWindow.present(hostID, title: LT("删除数据"), style: .page, canLeave: { m.step != .working }, { DeleteDataView(m: m) }) != .noWindow { return }
         let host = NSHostingController(rootView: DeleteDataView(m: m))
         let w = NSWindow(contentViewController: host)
-        w.title = "删除数据"
+        w.title = LT("删除数据")
         w.styleMask = [.titled, .closable]
         w.setContentSize(NSSize(width: 560, height: 460))      // 和「应用」窗口一样大
         w.center()
@@ -53,7 +53,7 @@ final class DeleteDataModel: ObservableObject {
 
     init(accessory: String, name: String) {
         self.accessory = accessory
-        self.name = name
+        self.name = LT(LTText(stringLiteral: name))      // 清单里的中文名，查主窗口的表（已是英文的查不到，照原样）
         DispatchQueue.global().async {
             let r = Result { try HubModel.shared.client.request("POST", "/accessories/delete-data", body: ["accessory": accessory, "dry_run": true], timeout: 150).1 }
             DispatchQueue.main.async {
@@ -94,9 +94,9 @@ struct DeleteDataView: View {
     var body: some View {
         LKPage {
             switch m.step {
-            case .loading: progress("正在看有哪些数据")
+            case .loading: progress(LT("正在看有哪些数据"))
             case .confirm: confirm
-            case .working: progress("正在删除")
+            case .working: progress(LT("正在删除"))
             case .done: done
             }
         } footer: {
@@ -115,11 +115,11 @@ struct DeleteDataView: View {
 
     private var confirm: some View {
         VStack(alignment: .leading, spacing: 0) {
-            LKTitle(title: "删除\(m.name)的数据", sub: (m.running ? "\(m.name)会先停用。" : "") + "删掉的数据找不回来。")
+            LKTitle(title: LT("删除\(m.name)的数据"), sub: (m.running ? LT("\(m.name)会先停用。") : "") + LT("删掉的数据找不回来。"))
             if let e = m.error {
                 LKNote(icon: "triangle-alert", text: e, kind: .danger)
             } else if m.paths.isEmpty && !m.canForget {
-                LKNote(icon: "info", text: "\(m.name)还没有数据。")
+                LKNote(icon: "info", text: LT("\(m.name)还没有数据。"))
             }
             if !m.paths.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
@@ -131,7 +131,7 @@ struct DeleteDataView: View {
             }
             if m.canForget {
                 LKGroup {
-                    LKSettingRow(icon: "brain", title: "同时从记忆里忘掉它的 \(m.records) 条记录、\(m.notes) 条理解") {
+                    LKSettingRow(icon: "brain", title: LT("同时从记忆里忘掉它的 \(m.records) 条记录、\(m.notes) 条理解")) {
                         Toggle("", isOn: $m.forget).toggleStyle(.switch).controlSize(.small).tint(.lkPrimary).labelsHidden()
                     }
                 }
@@ -143,15 +143,15 @@ struct DeleteDataView: View {
     private var done: some View {
         VStack(alignment: .leading, spacing: 0) {
             if let e = m.error {
-                LKTitle(title: "没有删除", sub: e)
+                LKTitle(title: LT("没有删除"), sub: e)
             } else {
-                LKTitle(title: m.errors.isEmpty ? "数据删了" : "没有全部删掉", sub: "\(m.name)现在是停用的，要用时在「应用」里点「开启」。")
+                LKTitle(title: m.errors.isEmpty ? LT("数据删了") : LT("没有全部删掉"), sub: LT("\(m.name)现在是停用的，要用时在「应用」里点「开启」。"))
             }
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(m.removed, id: \.self) { r in
                     HStack(alignment: .top, spacing: 10) {
                         LKStateIcon(state: .done)
-                        Text("已删除 " + r).font(.system(size: 12, design: .monospaced)).foregroundStyle(Color.lkMuted).fixedSize(horizontal: false, vertical: true)
+                        Text(LT("已删除 ") + r).font(.system(size: 12, design: .monospaced)).foregroundStyle(Color.lkMuted).fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 ForEach(m.errors, id: \.self) { e in
@@ -170,11 +170,11 @@ struct DeleteDataView: View {
             Spacer()
         case .confirm:
             Spacer()
-            Button("取消") { DeleteData.leave() }.buttonStyle(LKSecondaryButton(ghost: true))
-            Button("删除") { m.run() }.buttonStyle(LKPrimaryButton(destructive: true)).disabled(!m.canDelete)
+            Button(LT("取消")) { DeleteData.leave() }.buttonStyle(LKSecondaryButton(ghost: true))
+            Button(LT("删除")) { m.run() }.buttonStyle(LKPrimaryButton(destructive: true)).disabled(!m.canDelete)
         case .done:
             Spacer()
-            Button("完成") { DeleteData.leave() }.buttonStyle(LKPrimaryButton()).keyboardShortcut(.defaultAction)
+            Button(LT("完成")) { DeleteData.leave() }.buttonStyle(LKPrimaryButton()).keyboardShortcut(.defaultAction)
         }
     }
 }
